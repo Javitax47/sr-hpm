@@ -44,3 +44,45 @@ def test_kernel_aware_mix():
     s = mix(tt, "speed", 20)
     assert s["blk.30.ffn_up.weight"] == "Q3_K" and s["blk.30.attn_qkv.weight"] == "IQ4_XS"
     assert s["blk.30.ffn_down.weight"] == "IQ4_XS" and s["output.weight"] == "Q5_K"
+
+
+def _host(vram=5.0, ram=31.0):
+    return SimpleNamespace(vram_free_gib=vram, vram_total_gib=6.0, ram_gib=ram, cores=8, large_pages=False)
+
+
+def _model(**kw):
+    m = {"arch": "x", "bytes": 0, "layer_bytes": {}, "out_bytes": 0, "types": {}, "moe": False, "recurrent": False,
+         "dflash": False, "expert_types": set(), "ple": False, "iq3_exp_bytes": 0, "ple_bytes": 0, "ckpt": False}
+    m.update(kw)
+    return m
+
+
+def test_split_gguf_shards():
+    from srhpm.launch import shards
+    assert shards("m.gguf") == ["m.gguf"]
+    assert shards("a/M-IQ3-00001-of-00002.gguf") == ["a/M-IQ3-00001-of-00002.gguf", "a/M-IQ3-00002-of-00002.gguf"]
+
+
+def test_moe_track_plan(monkeypatch):
+    import srhpm.launch as L
+    gib = 2**30
+    moe = _model(bytes=27 * gib, moe=True, ckpt=True, expert_types={"IQ3_XXS"}, iq3_exp_bytes=int(13.6 * gib),
+                 ple=True, ple_bytes=int(10.7 * gib))
+    monkeypatch.setattr(L, "inspect", lambda p: moe)
+    env, args, why = L.plan("m.gguf", None, 32768, _host(), track="moe")
+    assert env["SRHPM_IQ3_LUT"] == "1" and env["GGML_OP_OFFLOAD_MIN_BATCH"] == "128" and env["SRHPM_CKPT_TAIL"] == "512"
+    assert "-ot" not in args and "-ngl" not in args  # upstream --fit places the experts; an override would turn it off
+    for flag in ("-fitt", "--cache-ram", "-ctxcp", "-lzm"):
+        assert flag in args
+    env, args, why = L.plan("m.gguf", None, 32768, _host(ram=16.0), track="moe")
+    assert "SRHPM_IQ3_LUT" not in env and "skipped" in why  # not enough RAM for the copies
+    moe["expert_types"] = {"Q4_K"}
+    env, _, _ = L.plan("m.gguf", None, 32768, _host(), track="moe")
+    assert "SRHPM_IQ3_LUT" not in env  # the table kernels only exist for IQ3 experts
+
+
+def test_small_hybrid_on_moe_track(monkeypatch):
+    import srhpm.launch as L
+    monkeypatch.setattr(L, "inspect", lambda p: _model(bytes=2**30, ckpt=True))
+    env, args, why = L.plan("m.gguf", None, 8192, _host(), track="moe")
+    assert env == {"SRHPM_CKPT_TAIL": "512"} and "-ngl" in args and "fits in VRAM" in why

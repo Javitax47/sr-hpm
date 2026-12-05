@@ -164,6 +164,10 @@ def plan(model: str, draft: str | None, ctx: int, host: Host, retrieval: bool = 
         args += ["-b", "2048", "-ub", "2048", "-fitt", "256", "--cache-ram", "0"]
         why = f"MoE of {weights:.1f} GiB (MoE track): experts that fit on the GPU (--fit), the rest on the CPU{why_lut}"
         draft = None
+    elif track == "moe" and not mi["moe"]:
+        # a dense model on the MoE build: its kernels are not there, so upstream --fit places the layers (stock path)
+        why = (f"dense model of {weights:.1f} GiB > VRAM {vram:.1f} GiB on the MoE build: upstream --fit places the "
+               f"layers (install the dense track for the SR-HPM kernels)")
     elif mi["moe"]:
         args += ["-ngl", "99", "-ot", "exps=CPU"]
         why = f"MoE of {weights:.1f} GiB: experts on the CPU, the rest on the GPU (install the MoE track for its kernels)"

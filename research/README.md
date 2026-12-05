@@ -1,8 +1,9 @@
 # Research log
 
 Everything SR-HPM ships was kept only after an A/B measurement on the reference laptop (RTX 3060 Laptop 6 GB,
-Ryzen 7 5800H, 32 GB DDR4-3200, Windows 11, Qwen3.8-27B + DFlash2). Every idea was first attacked with the cheapest
-experiment that could refute it. The lab notes are in Spanish ([notes/](notes/)); this page indexes them.
+Ryzen 7 5800H, 32 GB DDR4-3200, Windows 11; dense track: Qwen3.8-27B + DFlash2; MoE track: Qwen4-35B-A3B). Every
+idea was first attacked with the cheapest experiment that could refute it. The lab notes are in [notes/](notes/)
+(F3–F6 in Spanish, F8 in English); this page indexes them.
 
 ## Kept (measured gains)
 

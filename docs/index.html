@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SR-HPM — dense LLMs bigger than your GPU, 3.6× faster</title>
-<meta name="description" content="SR-HPM: a llama.cpp patch and launcher that verify speculative drafts on the CPU, taking a 27B dense model on a 6 GB laptop GPU from 2.7 to ~10 tokens per second with identical output.">
+<title>SR-HPM — llama.cpp add-ons for LLMs bigger than your GPU</title>
+<meta name="description" content="SR-HPM: llama.cpp patches and a launcher for models bigger than the GPU. Dense: 2.7 to ~10 tokens per second on a 6 GB laptop GPU with identical output. MoE: half the wait for the first token of a chat turn and +25-30 % decode.">
 <style>
 :root{--bg:#fbfbfd;--fg:#1a202c;--muted:#5a6475;--card:#fff;--line:#e3e7ee;--accent:#2b6cb0;--accent2:#d69e2e;--code:#f1f4f8}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1218;--fg:#e6e9ef;--muted:#9aa3b2;--card:#171b23;--line:#272d38;--accent:#63a4ff;--accent2:#f0b44c;--code:#1d222c}}
@@ -41,11 +41,12 @@ a{color:var(--accent)}
 <div class="wrap">
 <header>
   <p class="small" style="margin:0 0 8px;letter-spacing:.02em"><b>SR-HPM</b> · <b>S</b>peculative verification on <b>R</b>AM-resident weights for <b>H</b>eterogeneous <b>P</b>C <b>M</b>emory</p>
-  <h1>Dense LLMs bigger than your GPU, <span>3.6× faster</span></h1>
-  <p class="lede">SR-HPM is a llama.cpp patch and a launcher that make speculative decoding pay off when most of a
-  model lives in system RAM. A 27B dense model on a 6&nbsp;GB laptop GPU goes from <b>2.7</b> to <b>~10</b>
-  tokens per second, with exactly the same output. A second track, for MoE models with experts on the CPU, halves
-  the wait for the first token of every chat turn.</p>
+  <h1>LLMs bigger than your GPU, <span>faster</span> on a laptop</h1>
+  <p class="lede">SR-HPM is a set of training-free llama.cpp patches and a launcher for models that do not fit in the
+  GPU. <b>Dense track:</b> a 27B dense model on a 6&nbsp;GB laptop GPU goes from <b>2.7</b> to <b>~10</b> tokens per
+  second, with exactly the same output. <b>MoE track:</b> with a 35B MoE's experts on the CPU, the wait for the first
+  token of a chat turn halves (<b>0.70&nbsp;→&nbsp;0.35&nbsp;s</b>) and decoding rises <b>22&nbsp;→&nbsp;28</b> tokens per
+  second. Not a plug-in for other engines: it needs the patched llama.cpp.</p>
   <div class="btns">
     <a class="btn primary" href="https://github.com/Javitax47/sr-hpm">Code on GitHub</a>
     <a class="btn" href="srhpm.pdf">Paper (PDF)</a>
@@ -60,6 +61,12 @@ a{color:var(--accent)}
     <div class="card"><div class="big">0</div><div class="small">extra quality loss: greedy output identical to non-speculative decoding</div></div>
     <div class="card"><div class="big">1.18×</div><div class="small">cost of verifying 4 tokens vs 1 on the CPU (llama.cpp: 2.1–2.7×)</div></div>
     <div class="card"><div class="big">~20</div><div class="small">ideas that did <i>not</i> work, each with the experiment that refuted it</div></div>
+  </div>
+  <div class="grid" style="margin-top:14px">
+    <div class="card"><div class="big">−50&nbsp;%</div><div class="small">time to first token of a chat turn, Qwen4-35B-A3B MoE (0.70 → 0.35 s p50; 0.22 s with prefill while typing)</div></div>
+    <div class="card"><div class="big">+25–30&nbsp;%</div><div class="small">decode, same MoE (21.5–23.4 → 27–29 tok/s), from lossless 4-bit IQ3 expert kernels</div></div>
+    <div class="card"><div class="big">−56&nbsp;%</div><div class="small">time to the first sentence of the answer (1.59 → 0.70 s p50)</div></div>
+    <div class="card"><div class="big" style="color:var(--accent2)">2×</div><div class="small"><i>slower</i> first long prompt after a start, and −20&nbsp;% on 512-token prompts: the MoE track's cost</div></div>
   </div>
   <div class="card" style="margin-top:14px">
     <svg viewBox="0 0 900 300" width="100%" role="img" aria-label="Decode speed as components are added">
@@ -106,16 +113,29 @@ a{color:var(--accent)}
   <p>With a MoE model's experts on the CPU, a short chat turn is bound by reading the experts its tokens route to.
   The MoE track multiplies IQ3 experts from lossless 4-bit copies, decodes each chat turn in one batch with the
   recurrent-state checkpoints moved off the time to first token, and lets a client process the message while it is
-  being typed. Qwen4-35B-A3B on the same laptop, 30 chat turns on a cached 4k history, realistic sampling (p50 / p95):</p>
+  being typed. Qwen4-35B-A3B on the same laptop, 30 chat turns on a cached 4k history, realistic sampling; gains and
+  losses against stock llama.cpp with the same placement (p50 / p95):</p>
   <div class="tbl"><table>
-    <tr><th>Configuration</th><th>Time to first token</th><th>Time to first sentence</th><th>Decode</th></tr>
-    <tr><td>stock llama.cpp</td><td>0.70 / 1.31 s</td><td>1.59 / 2.17 s</td><td>21.5–23.4 tok/s</td></tr>
-    <tr><td><b>SR-HPM</b></td><td><b>0.35 / 0.63 s</b></td><td><b>0.70 / 1.15 s</b></td><td><b>27–29 tok/s</b></td></tr>
-    <tr><td>SR-HPM + prefill while typing</td><td><b>0.22 / 0.27 s</b></td><td>0.66 / 0.90 s</td><td>~28.5 tok/s</td></tr>
+    <tr><th>Measurement</th><th>Stock</th><th>SR-HPM</th><th>Change</th></tr>
+    <tr><td>Decode in chat (realistic sampling)</td><td>21.5–23.4 tok/s</td><td>27–29 tok/s</td><td><b>+25–30&nbsp;%</b></td></tr>
+    <tr><td>Decode, llama-bench tg128</td><td>26.8 tok/s</td><td>32.2 tok/s</td><td><b>+20&nbsp;%</b></td></tr>
+    <tr><td>Time to first token, p50 / p95</td><td>0.70 / 1.31 s</td><td>0.35 / 0.63 s</td><td><b>−50 / −52&nbsp;%</b></td></tr>
+    <tr><td>Same, with prefill while typing</td><td>0.70 / 1.31 s</td><td>0.22 / 0.27 s</td><td><b>−69 / −79&nbsp;%</b></td></tr>
+    <tr><td>Time to first sentence, p50</td><td>1.59 s</td><td>0.70 s</td><td><b>−56&nbsp;%</b></td></tr>
+    <tr><td>60-token prompt (pp60)</td><td>77 tok/s</td><td>67–100 tok/s</td><td>about the same</td></tr>
+    <tr><td>512-token prompt (pp512)</td><td>366 tok/s</td><td>292 tok/s</td><td>−20&nbsp;%</td></tr>
+    <tr><td>1.4k tokens pasted mid-conversation</td><td>3.1 s</td><td>3.3 s</td><td>about the same</td></tr>
+    <tr><td>First 5k-token prompt after a start</td><td>12.1 s</td><td>21–24 s</td><td>~2× slower</td></tr>
+    <tr><td>Quality</td><td colspan="2">identical weights; the IQ3 kernels' numerical error is slightly <i>below</i> stock's</td><td>same</td></tr>
   </table></div>
-  <p class="small">Applies to MoE models with IQ3_XXS / IQ3_S experts (kernels) and to any recurrent, conv or
-  sliding-window model in llama-server (checkpoints). The first long prompt after a start is ~2× slower than stock
-  (the expert copies take ~11 GB of RAM). See the README's applicability table.</p>
+  <p class="small">Why decode gains less than on the dense track: speculative decoding does not help a MoE (each
+  verified token activates other experts; MTP drafting measured slower), so the decode gain comes only from reading
+  the experts faster, and RAM bandwidth caps it. The prompt-side losses come from RAM: the expert copies (~11 GB)
+  push the mapped originals the GPU reads for big batches out of memory.</p>
+  <p class="small"><b>Conditions:</b> the kernels need IQ3_XXS / IQ3_S experts on the CPU, AVX2 and free RAM of
+  about 1.5× the CPU experts plus 4 GB; the checkpoint change needs a recurrent, conv or sliding-window model in
+  llama-server and a client that resends the conversation unchanged; prefill while typing needs client support.
+  Details per gain in the README (<i>Getting these gains</i>).</p>
 </section>
 
 <section id="install">
@@ -150,13 +170,13 @@ print(r.choices[0].message.content)</code></pre>
   <div class="tbl"><table>
     <tr><th>Good fit</th><th>Less of a fit</th></tr>
     <tr><td>Long generations from moderate prompts: assistants, code, writing, agents</td><td>Huge prompts with very short answers (classification, RAG with one-line answers): prompt processing is ~130 tok/s vs ~220 in stock llama.cpp</td></tr>
-    <tr><td>One user, or one pipeline worker at a time</td><td>Many concurrent requests: they queue, one sequence at a time</td></tr>
+    <tr><td>One user, or one pipeline worker at a time</td><td>Many concurrent requests: one sequence gets the full speed; <code>--parallel</code> on the dense track adds +18&nbsp;% aggregate at 4 sequences</td></tr>
     <tr><td>Dense models that do not fit in VRAM, with a drafter; MoE models with CPU experts, in chat</td><td>Plain-attention models that fit in VRAM, embeddings: stock llama.cpp path (no gain, no loss)</td></tr>
   </table></div>
 </section>
 
 <section>
-  <h2>Context window, sampling and thinking</h2>
+  <h2>Context window, sampling and thinking (dense track)</h2>
   <p>Qwen3.8-27B accepts up to 262k tokens. A q8 KV cache costs nothing measurable in quality and can live in RAM
   (<code>--ctx 131072 --kv-type q8_0 --kv-ram</code>). What costs speed is the text actually in context:</p>
   <div class="tbl"><table>
@@ -175,7 +195,7 @@ print(r.choices[0].message.content)</code></pre>
 <section>
   <h2>Shorter answers, shorter waits</h2>
   <p>What you wait for is tokens ÷ speed. A one-line system prompt asking for brevity cuts the tokens far more than it
-  costs in speed (same 10 prompts, complete answers, two rounds):</p>
+  costs in speed, and it works with any engine (Qwen3.8-27B, same 10 prompts, complete answers, two rounds):</p>
   <div class="tbl"><table>
     <tr><th>System prompt</th><th>Tokens per answer</th><th>Decode</th><th>Seconds per answer</th></tr>
     <tr><td>none</td><td>563</td><td>10.2–10.6 tok/s</td><td>56–58 s</td></tr>
@@ -196,6 +216,7 @@ print(r.choices[0].message.content)</code></pre>
     <li>Activation sparsity with a pass-shared mask: skipping 10&nbsp;% of weight blocks costs 5–10× the quantization error.</li>
     <li>Dropping redundant layers: two layers already more than double the KLD.</li>
     <li>Reranking the drafter's 16 candidates without training: the right token is there, but telling which costs as much as verifying it.</li>
+    <li>MoE: a fixed set of hot experts in VRAM (the hot set changes with the topic), and MTP speculation (slower).</li>
   </ul>
   <p>The full list, with numbers and scripts, is in the <a href="srhpm.pdf">paper</a> and in
   <a href="https://github.com/Javitax47/sr-hpm/tree/main/research">research/</a>.</p>

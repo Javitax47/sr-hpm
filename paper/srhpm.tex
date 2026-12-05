@@ -15,7 +15,7 @@
 \newcommand{\tps}{tok/s}
 
 \title{\textbf{SR-HPM: Speculative Verification on the CPU}\\[2pt]
-\large Fast decoding of dense LLMs larger than GPU memory, and low-latency chat with MoE models,\\ on consumer hardware}
+\large Fast decoding of dense LLMs larger than GPU memory\\ and low-latency chat with MoE models, on consumer hardware}
 \author{Javitax47\thanks{Code, data and lab notes: \url{https://github.com/Javitax47/sr-hpm}.
 The experiments, code and text were produced with the assistance of an AI coding agent (Claude, Anthropic)
 under the author's direction.}}
@@ -77,10 +77,10 @@ GPU speed (\S\ref{sec:recurrent});
 over PCIe while the CPU computes the rest (\S\ref{sec:dgpu});
 \item placement, drafting, quantization and system choices, each justified by an A/B measurement, and a launcher
 that applies them to any dense GGUF model (\S\ref{sec:system});
-\item a catalogue of refuted ideas with the experiments that refuted them (\S\ref{sec:negative}), and an analysis of
-where the remaining time goes;
 \item a MoE track for chat latency with CPU-resident experts: lossless IQ3 table kernels, checkpoint placement in
-llama-server and prefill while typing, with the conditions under which each one pays off (\S\ref{sec:moe}).
+llama-server and prefill while typing, with the conditions under which each one pays off (\S\ref{sec:moe});
+\item a catalogue of refuted ideas with the experiments that refuted them (\S\ref{sec:negative}), and an analysis of
+where the remaining time goes.
 \end{itemize}
 
 \section{Setting and methodology}
@@ -94,7 +94,7 @@ the GPU.
 \paragraph{Metrics.} Decode speed is the mean over 10 fixed prompts (code, math, prose, translation; Spanish and
 English), 200 greedy tokens each, with thinking disabled. A hash of the outputs certifies exactness: changes that
 must not alter the output are rejected if the hash changes. Quality is the KL divergence to the Q8\_0 model on
-$16\times512$ tokens of a held-out corpus (\texttt{llama-perplexity --kl-divergence}), with the fraction of positions
+$16\times512$ tokens of a held-out corpus (\texttt{llama-perplexity -{}-kl-divergence}), with the fraction of positions
 where the top token agrees. $\tau$ is the number of tokens produced per verification pass.
 
 \paragraph{Noise.} The laptop drifts by $\pm10\%$ with temperature and background load. Every comparison is made in
@@ -220,7 +220,7 @@ ${\sim}3.5$-bit quantization costs 0.043 (KLD to Q8\_0).}
 \label{tab:relax}
 \end{table}
 
-\section{Results}
+\section{Results: dense track}
 
 \begin{figure}[t]
 \centering
@@ -373,7 +373,12 @@ starting the server. The second row is from an earlier session than the other th
 \paragraph{Results.} Table~\ref{tab:moe}: the median TTFT halves, and with prefill while typing it falls to 0.22\,s
 with a p95 of 0.27\,s---stalls are gone as well. The cost is memory: the IQ3 copies take ${\sim}16$\,GB in the
 32\,GB machine and push the mapped originals out of the file cache, so the first long prompt after a start reads them
-back from the SSD (12 vs 21--24\,s). Long prompts later in a conversation are on par with stock. On LFM3-VL-2B, a
+back from the SSD (12 vs 21--24\,s). Long prompts later in a conversation are on par with stock (1.4k pasted tokens:
+3.1 vs 3.3\,s). In llama-bench, 60-token prompts run at 67--100 vs 77\,\tps{} and 512-token prompts at 292 vs
+366\,\tps{} ($-20\%$): batches of 128+ tokens still go to the GPU, but the originals it reads compete with the copies
+for RAM. Decode gains less than on the dense track ($+25$--$30\%$ against $3.6\times$) because speculative
+verification does not help a MoE; the gain comes only from reading the experts faster, which RAM bandwidth caps.
+On LFM3-VL-2B, a
 small hybrid model (short convolutions and sliding-window attention) fully on the GPU, one decode per turn takes the
 TTFT from 0.06 to 0.03\,s with unchanged decode: the change removes decodes and copies, so it gains what they cost.
 
@@ -395,7 +400,7 @@ ${\sim}0.3$\,s of expert work on this machine without reading fewer bytes, which
 
 \section{What did not work}\label{sec:negative}
 
-\begin{table}[t]
+\begin{table}[htb]
 \centering\small
 \begin{tabular}{p{0.37\linewidth}p{0.55\linewidth}}
 \toprule
@@ -438,14 +443,16 @@ residual stream are ${\sim}16\times$ more sensitive per unit of weighted error.
 
 \section{Limitations and future work}
 
-The fast kernels need x86-64 with AVX2; VNNI and AMX machines and ARM are untested. Rollback assumes one sequence,
-so concurrent requests are queued rather than batched, and prompt processing is slower than in stock llama.cpp.
+The fast kernels need x86-64 with AVX2; VNNI and AMX machines and ARM are untested. The lazy rollback
+assumes one sequence: with several (\texttt{-{}-parallel}) the launcher keeps full snapshots, and one sequence gets the
+full speed. Prompt processing is slower than in stock llama.cpp.
 Decode still degrades with long contexts (2.2\,\tps{} at 100k tokens), where CPU attention over the cache
 dominates.
 The dGPU co-verifier is implemented for Windows and CUDA. All measurements are on one laptop; desktop CPUs with DDR5
 and more VRAM shift the balance (more layers on the GPU, more bandwidth), and Linux frees ${\sim}1$\,GB of VRAM
 that WDDM reserves. The MoE track was measured on one MoE model; its table kernels apply only to IQ3 experts, and
-its memory trade-off makes the first long prompt after a start about twice as slow as stock. The two levers left with large margins require training, which is outside the scope of a tool
+its memory trade-off makes the first long prompt after a start about twice as slow as stock. The two levers left
+for the dense track with large margins require training, which is outside the scope of a tool
 for existing models: adapting the drafter's candidate selector to the quantized target (the 4.1$\to$6.3 headroom), and
 layer dropping with a short healing fine-tune.
 
@@ -454,7 +461,10 @@ layer dropping with a short healing fine-tune.
 Speculative decoding helps memory-bound CPU inference only if verification is memory-flat. Making it so on a
 consumer CPU, and then removing the rollback, prompt-processing, placement and idle-GPU costs that appear next,
 turns a 27B dense model on a 6\,GB laptop GPU from 2.7 into ${\sim}10$ tokens per second with identical output. The
-remaining distance to 20 is set by DRAM bandwidth and by the drafter, not by the software around them.
+remaining distance to 20 is set by DRAM bandwidth and by the drafter, not by the software around them. With a
+MoE's experts on the CPU speculation does not help; there the same habit of following the measured cost---reading
+IQ3 experts through an exact 4-bit table, and keeping state copies and extra decodes off the time to first
+token---halves the wait for the first token of a chat turn and raises decode by a quarter.
 
 \begin{thebibliography}{9}\small
 \bibitem{leviathan} Y.~Leviathan, M.~Kalman, Y.~Matias. Fast inference from transformers via speculative decoding.

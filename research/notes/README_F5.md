@@ -10,7 +10,7 @@
 **Medida:**
 - `llama-server` con el borrador DFlash2 (Q4_K_M) en GPU y n = 3.
 - 5 prompts × 200 tokens, temperatura 0.
-- Batería en [run_f4.sh](run_f4.sh); resultados en `f0/results/f4_*.json`.
+- Batería en run_f4.sh; resultados en `f0/results/f4_*.json`.
 
 ## Progresión
 
@@ -34,11 +34,11 @@ Como referencia, Q4_0 (recuantizado desde Q3_K_XL, peor calidad) con todas las m
 
 ## Exactitud
 
-- **Kernels SRV con C4 frente a la ruta de serie** (KLD de `llama-perplexity` en lotes de 4 tokens, [run_kld_srv.sh](run_kld_srv.sh)): **KLD 0,000000**, perplejidad 7,12767 frente a 7,12768. Coincide en el token más probable el 99,9 % de las veces.
+- **Kernels SRV con C4 frente a la ruta de serie** (KLD de `llama-perplexity` en lotes de 4 tokens, run_kld_srv.sh): **KLD 0,000000**, perplejidad 7,12767 frente a 7,12768. Coincide en el token más probable el 99,9 % de las veces.
 - **Comprobación interna** (`GGML_SRV_CHECK=1`): en todas las llamadas, la salida es idéntica bit a bit al `vec_dot` de ggml.
 - **Fallo encontrado y corregido:** la primera versión cuantizaba las activaciones con `127/|max|`, frente a `-127/max` de la ruta de serie, y daba KLD 0,005. Ahora replica `quantize_row_q8_K_ref`.
 - **Instantáneas GDN directas:** texto y borradores idénticos con y sin el cambio.
-- **C4:** salida idéntica bit a bit a la del kernel IQ3 nativo ([srv_bench.cpp](srv_bench.cpp)).
+- **C4:** salida idéntica bit a bit a la del kernel IQ3 nativo ([srv_bench.cpp](../tools/srv_bench.cpp)).
 
 ## Dónde se va una pasada hoy (~0,39 s para 4 tokens verificados, unos 3,25 aceptados)
 
@@ -91,4 +91,4 @@ llama-server -m Qwen3.8-27B-UD-Q3_K_XL.gguf -ngl 23 -c 4096 -fa on -t 8 -tb 16 -
 
 Requisitos:
 - La DLL `ggml-cpu.dll` compilada con clang (`build_cpu_clang.bat`).
-- El parche [llama-srhpm.patch](llama-srhpm.patch) aplicado sobre llama.cpp `d05706b`.
+- El parche llama-srhpm.patch aplicado sobre llama.cpp `d05706b`.

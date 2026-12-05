@@ -9,9 +9,9 @@
 
 | Pieza | Archivo |
 |---|---|
-| Kernel Q4S como nuevo *repack* de ggml-cpu. Se activa con `GGML_Q4S=1` y solo afecta a los tensores Q4_0 con K % 256 = 0 | `ggml/src/ggml-cpu/q4s-verify.inc` (234 líneas) y `repack.cpp` (+10). Parche completo en [llama-q4s.patch](llama-q4s.patch) |
-| Batería F4 con `llama-server` | [run_f4.sh](run_f4.sh), que usa [f0/f0b_spec.py](../f0/f0b_spec.py) |
-| Medición de exactitud (KLD frente a la ruta de serie) | [run_kld.sh](run_kld.sh), resultado en [results/f3_kld.json](results/f3_kld.json) |
+| Kernel Q4S como nuevo *repack* de ggml-cpu. Se activa con `GGML_Q4S=1` y solo afecta a los tensores Q4_0 con K % 256 = 0 | `ggml/src/ggml-cpu/q4s-verify.inc` (234 líneas) y `repack.cpp` (+10). Parche completo en llama-q4s.patch |
+| Batería F4 con `llama-server` | run_f4.sh, que usa f0/f0b_spec.py |
+| Medición de exactitud (KLD frente a la ruta de serie) | run_kld.sh, resultado en results/f3_kld.json |
 
 Formato Q4S, el mismo que en F2b:
 - Los códigos de 4 bits se empaquetan por pares de bloques de 32 columnas.

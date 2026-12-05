@@ -11,7 +11,7 @@ changes how fast the tokens come out. Two tracks, each a patch on its own llama.
 | **dense** ([patch/](patch/)) | dense models larger than the VRAM | speculative drafts verified on the CPU with kernels built for 2–8 tokens | Qwen3.8-27B: **2.7 → 9.6–10.2 tok/s** decode |
 | **moe** ([patch/moe/](patch/moe/)) | MoE models with experts on the CPU, hybrid (recurrent) models in chat | lossless 4-bit IQ3 expert kernels; chat turns in one batch with state checkpoints off the time to first token; prefill while typing | Qwen4-35B-A3B: **time to first token −50 %** (−69 % with prefill while typing), **decode +25–30 %** |
 
-📄 **Paper (dense track):** [paper/srhpm.pdf](paper/srhpm.pdf) · 🌐 **Site:** https://javitax47.github.io/sr-hpm/
+📄 **Paper (both tracks):** [paper/srhpm.pdf](paper/srhpm.pdf) · 🌐 **Site:** https://javitax47.github.io/sr-hpm/
 
 ### What SR-HPM is and is not
 
@@ -43,7 +43,7 @@ applies to a class of models (an architecture, a quantization type, a placement)
 Decode: 10 short prompts, 200 greedy tokens each. Prompt processing: one 3.6k-token prompt. SR-HPM trades some prompt
 speed (fewer layers' weights stream through the GPU per batch) for 3.6× faster decoding.
 
-**MoE track:** Qwen4-35B-A3B UD-IQ3_XXS (256 experts, 8 active, 13.6 GiB of IQ3 experts; 30 of 41 layers recurrent). Measured in
+**MoE track:** Qwen4-35B-A3B UD-IQ3_XXS (256 experts, 8 active, 13.6 GiB of IQ3 experts; 30 of its 40 layers recurrent). Measured in
 an ordinary chat: 30 turns of 5–60 new tokens on a cached 4k-token history, thinking off, Qwen's recommended sampling
 (temp 0.7, top-p 0.8, top-k 20, presence 1.5). Seconds, p50 / p95. Same flags in every row (`-ncmoe 35`, `-b/-ub 2048`,
 q8 KV cache):
@@ -56,6 +56,12 @@ q8 KV cache):
 
 The first long prompt after a start is slower: the IQ3 expert copies (+~11 GB of RAM) push the mapped originals,
 which the GPU path reads, out of the file cache. Later long prompts are on par with stock.
+
+In llama-bench (same placement): decode (tg128) 26.8 → 32.2 tok/s (+20 %); 60-token prompts 77 → 67–100 tok/s
+(about the same); 512-token prompts 366 → 292 tok/s (**−20 %**). Decode gains less than on the dense track because
+speculative verification does not help a MoE: every verified token activates other experts (MTP drafting measured
+slower), so the gain comes only from reading the experts faster, and RAM bandwidth caps it. Quality is unchanged: the
+IQ3 table kernels are exact up to an fp16 block scale, and their numerical error is slightly below stock's.
 
 On a small hybrid model fully on the GPU (LFM3-VL-2B) the checkpoint change also applies: time to first token
 0.06 → 0.03 s, decode unchanged (~174 tok/s). The gain scales with what one extra decode costs, which is large when
@@ -314,9 +320,8 @@ with 8 of 256 experts per token, 20 tokens touch ~47 % of them.
    drop the reasoning from the history.
 3. **Prefill while typing** (above).
 
-The dense story — including the ~25 ideas that did **not** work and why — is in the [paper](paper/srhpm.pdf).
-The MoE track's lab notes, negative results included (hot experts in VRAM, MTP speculation), are in
-[research/notes/F8_latency_moe.md](research/notes/F8_latency_moe.md).
+Both tracks, including the ideas that did **not** work and why, are in the [paper](paper/srhpm.pdf). Lab notes:
+[research/](research/) (the MoE track: [research/notes/F8_latency_moe.md](research/notes/F8_latency_moe.md)).
 
 ## Repository layout
 
