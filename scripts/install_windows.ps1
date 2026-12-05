@@ -2,12 +2,18 @@
 # toolkit is installed, the CPU backend rebuilt with clang-cl (-march=native) when LLVM is installed, the dGPU
 # co-verifier DLL, and the Python launcher's dependencies.
 #
+# Two tracks, each a patch on its own llama.cpp commit:
+#   -Track dense (default)  dense models larger than the VRAM: speculative verification on the CPU (patch/)
+#   -Track moe              MoE models with experts on the CPU and hybrid (recurrent) models: IQ3 expert kernels and
+#                           chat-latency changes in llama-server, on a newer llama.cpp (patch/moe/)
+#
 # Requirements: Git, CMake >= 3.24, Visual Studio 2022 (or Build Tools) with "Desktop development with C++",
 # Python >= 3.10. Optional: NVIDIA CUDA Toolkit 12.x (GPU offload), LLVM/clang-cl (~10-20 % faster CPU kernels).
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 [-Dest <dir>] [-NoCuda] [-Jobs 16]
-#       [-Upstream <git url or local clone>] [-NoPip]
+#   powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 [-Track dense|moe] [-Dest <dir>] [-NoCuda]
+#       [-Jobs 16] [-Upstream <git url or local clone>] [-NoPip]
 param(
+    [ValidateSet("dense", "moe")][string]$Track = "dense",
     [string]$Dest = "",
     [switch]$NoCuda,
     [int]$Jobs = [Environment]::ProcessorCount,
@@ -16,9 +22,15 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $Repo = Split-Path -Parent $PSScriptRoot
-if (-not $Dest) { $Dest = Join-Path $Repo "llama.cpp-srhpm" }
-$Commit = (Get-Content (Join-Path $Repo "patch\UPSTREAM_COMMIT") -First 1).Trim()
-$Patch = Join-Path $Repo "patch\srhpm.patch"
+if ($Track -eq "moe") {
+    if (-not $Dest) { $Dest = Join-Path $Repo "llama.cpp-srhpm-moe" }
+    $Commit = (Get-Content (Join-Path $Repo "patch\moe\UPSTREAM_COMMIT") -First 1).Trim()
+    $Patch = Join-Path $Repo "patch\moe\srhpm-moe.patch"
+} else {
+    if (-not $Dest) { $Dest = Join-Path $Repo "llama.cpp-srhpm" }
+    $Commit = (Get-Content (Join-Path $Repo "patch\UPSTREAM_COMMIT") -First 1).Trim()
+    $Patch = Join-Path $Repo "patch\srhpm.patch"
+}
 
 function Step($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Need($exe, $hint) {
@@ -45,7 +57,7 @@ if (-not (Test-Path (Join-Path $Dest ".git"))) {
 git -C $Dest fetch --quiet origin $Commit
 git -C $Dest checkout --quiet --force $Commit
 git -C $Dest clean -fdq -e build -e build-clang
-Step "applying the SR-HPM patch"
+Step "applying the SR-HPM patch ($Track track)"
 git -C $Dest apply --whitespace=nowarn $Patch
 
 $cuda = (-not $NoCuda) -and (Get-Command nvcc -ErrorAction SilentlyContinue)
@@ -72,7 +84,7 @@ if ($clang) {
     Write-Host "    LLVM not found: keeping the MSVC ggml-cpu (install LLVM for faster CPU kernels)" -ForegroundColor Yellow
 }
 
-if ($cuda) {
+if ($cuda -and $Track -eq "dense") {
     Step "dGPU co-verifier (srhpm_dgpu.dll)"
     Push-Location (Join-Path $Repo "dgpu")
     nvcc -O3 -arch=native --shared -cudart static -o "$bin\srhpm_dgpu.dll" dgpu.cu
@@ -85,7 +97,8 @@ if (-not $NoPip) {
 }
 
 Write-Host ""
-Write-Host "SR-HPM is ready: $bin\llama-server.exe" -ForegroundColor Green
+Write-Host "SR-HPM ($Track track) is ready: $bin\llama-server.exe" -ForegroundColor Green
 Write-Host "  python -m srhpm.launch <model.gguf> [--draft <drafter.gguf>] --run"
-Write-Host "  (set SRHPM_LLAMA_DIR=$Dest if you installed outside the repository)"
+$var = if ($Track -eq "moe") { "SRHPM_LLAMA_MOE_DIR" } else { "SRHPM_LLAMA_DIR" }
+Write-Host "  (set $var=$Dest if you installed outside the repository)"
 Write-Host "  Optional: scripts\grant_large_pages.ps1 (as administrator) for 2 MB pages"

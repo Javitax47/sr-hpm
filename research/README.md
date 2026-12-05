@@ -74,6 +74,23 @@ hash equals the stock run's). `test-backend-ops -o FLASH_ATTN_EXT -b CPU`: 5379/
 | 63k | 0.71 | 2.5 | — |
 | 100k | 0.50 | 1.9 | 2.2 tok/s |
 
+## MoE track: chat latency with CPU experts (4–5 Dec. 2026)
+
+Qwen4-35B-A3B UD-IQ3_XXS, experts of 35 of 40 layers on the CPU. Lab note (English):
+[notes/F8_latency_moe.md](notes/F8_latency_moe.md).
+
+| Idea | Result | Kept |
+|---|---|---|
+| IQ3_XXS / IQ3_S experts as lossless 4-bit table copies (`SRHPM_IQ3_LUT`) | ×1.2–2.7 per expert product; decode 22 → 28 tok/s; NMSE below stock | yes |
+| One decode per chat turn, checkpoints after the answer (`SRHPM_CKPT_TAIL`) | TTFT p50 0.70 → 0.35 s (with the above) | yes |
+| Prefill while typing (`srhpm_prefill`) | TTFT p50 0.22 s, p95 0.27 s | yes |
+| `-b/-ub 2048` | 5k-token prompt 22.5 → 12.0 s (stock) | yes |
+| Hot experts in VRAM (router skew; upstream MoE cache) | skew depends on the domain; ties `-ncmoe 35` after warm-up, worse cold | no |
+| Dropping mapped IQ3 originals from RAM (`SRHPM_RELEASE_ORIGINALS`) | no paging, but long prompts read the originals from disk (5k: 24 → 45–55 s) | opt-in |
+| IQ4_XS through the same table kernels | ×0.9–1.2 | no |
+| MTP speculation | 30 % acceptance; 17–20 vs 19–21 tok/s | no |
+| Short-turn prefill below ~0.3 s | union of routed experts is ~7 GB at 20 tokens: memory floor ~190 ms | needs lossy compression (out of scope) |
+
 ## Tools
 
 `tools/` holds the scripts and micro-benchmarks behind these numbers. They were written for the reference machine

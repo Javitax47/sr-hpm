@@ -44,7 +44,8 @@ a{color:var(--accent)}
   <h1>Dense LLMs bigger than your GPU, <span>3.6× faster</span></h1>
   <p class="lede">SR-HPM is a llama.cpp patch and a launcher that make speculative decoding pay off when most of a
   model lives in system RAM. A 27B dense model on a 6&nbsp;GB laptop GPU goes from <b>2.7</b> to <b>~10</b>
-  tokens per second, with exactly the same output.</p>
+  tokens per second, with exactly the same output. A second track, for MoE models with experts on the CPU, halves
+  the wait for the first token of every chat turn.</p>
   <div class="btns">
     <a class="btn primary" href="https://github.com/Javitax47/sr-hpm">Code on GitHub</a>
     <a class="btn" href="srhpm.pdf">Paper (PDF)</a>
@@ -100,20 +101,40 @@ a{color:var(--accent)}
   </table></div>
 </section>
 
+<section>
+  <h2>MoE track: shorter waits in chat</h2>
+  <p>With a MoE model's experts on the CPU, a short chat turn is bound by reading the experts its tokens route to.
+  The MoE track multiplies IQ3 experts from lossless 4-bit copies, decodes each chat turn in one batch with the
+  recurrent-state checkpoints moved off the time to first token, and lets a client process the message while it is
+  being typed. Qwen4-35B-A3B on the same laptop, 30 chat turns on a cached 4k history, realistic sampling (p50 / p95):</p>
+  <div class="tbl"><table>
+    <tr><th>Configuration</th><th>Time to first token</th><th>Time to first sentence</th><th>Decode</th></tr>
+    <tr><td>stock llama.cpp</td><td>0.70 / 1.31 s</td><td>1.59 / 2.17 s</td><td>21.5–23.4 tok/s</td></tr>
+    <tr><td><b>SR-HPM</b></td><td><b>0.35 / 0.63 s</b></td><td><b>0.70 / 1.15 s</b></td><td><b>27–29 tok/s</b></td></tr>
+    <tr><td>SR-HPM + prefill while typing</td><td><b>0.22 / 0.27 s</b></td><td>0.66 / 0.90 s</td><td>~28.5 tok/s</td></tr>
+  </table></div>
+  <p class="small">Applies to MoE models with IQ3_XXS / IQ3_S experts (kernels) and to any recurrent, conv or
+  sliding-window model in llama-server (checkpoints). The first long prompt after a start is ~2× slower than stock
+  (the expert copies take ~11 GB of RAM). See the README's applicability table.</p>
+</section>
+
 <section id="install">
   <h2>Install and run</h2>
   <p>Windows (Visual Studio 2022 C++ tools, CMake, Git, Python; optional CUDA 12 and LLVM):</p>
 <pre><code>git clone https://github.com/Javitax47/sr-hpm
 cd sr-hpm
-powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1              # dense track
+powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -Track moe   # MoE track
 python -m srhpm.launch model.gguf --draft drafter.gguf --run</code></pre>
   <p>Linux:</p>
 <pre><code>git clone https://github.com/Javitax47/sr-hpm &amp;&amp; cd sr-hpm
-bash scripts/install_linux.sh
+bash scripts/install_linux.sh                # dense track
+bash scripts/install_linux.sh --track moe    # MoE track
 python3 -m srhpm.launch model.gguf --draft drafter.gguf --run</code></pre>
-  <p>The launcher reads the model and the machine, picks the plan (all-GPU, MoE or SR-HPM), and starts an
-  OpenAI-compatible server on <code>127.0.0.1:8080</code>. Works with any dense GGUF model; the large gains need a
-  drafter (DFlash/DFlash2 or a small model of the same family).</p>
+  <p>The launcher reads the model and the machine, picks the track and the plan, and starts an
+  OpenAI-compatible server on <code>127.0.0.1:8080</code>. Dense track: any dense GGUF model; the large gains need a
+  drafter (DFlash/DFlash2 or a small model of the same family). MoE track: MoE models (upstream <code>--fit</code>
+  places the experts) and recurrent / sliding-window models.</p>
 </section>
 
 <section>
@@ -130,7 +151,7 @@ print(r.choices[0].message.content)</code></pre>
     <tr><th>Good fit</th><th>Less of a fit</th></tr>
     <tr><td>Long generations from moderate prompts: assistants, code, writing, agents</td><td>Huge prompts with very short answers (classification, RAG with one-line answers): prompt processing is ~130 tok/s vs ~220 in stock llama.cpp</td></tr>
     <tr><td>One user, or one pipeline worker at a time</td><td>Many concurrent requests: they queue, one sequence at a time</td></tr>
-    <tr><td>Dense models that do not fit in VRAM, with a drafter</td><td>Models that fit in VRAM, MoE models, embeddings: the launcher falls back to stock llama.cpp (no gain, no loss)</td></tr>
+    <tr><td>Dense models that do not fit in VRAM, with a drafter; MoE models with CPU experts, in chat</td><td>Plain-attention models that fit in VRAM, embeddings: stock llama.cpp path (no gain, no loss)</td></tr>
   </table></div>
 </section>
 

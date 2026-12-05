@@ -1,0 +1,1242 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 88def150..96a41a68 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -28,6 +28,9 @@
+ #include <sys/types.h>
+ #include <sys/sysctl.h>
+ #endif
++#if defined(__linux__)
++#include <sys/mman.h>
++#endif
+ 
+ 
+ // backend buffer type
+@@ -2156,6 +2159,56 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
++// SR-HPM hybrid IQ3 LUT (SRHPM_IQ3_LUT >= 1 and SRHPM_RELEASE_ORIGINALS=1): the CPU multiplies IQ3 experts from
++// repacked side copies and reads the mapped originals only to upload them to the GPU for large batches (op offload).
++// Once a graph runs without such uploads (the large prompt is done), drop the uploaded originals from the working set
++// (they stay in the file cache), so that under memory pressure Windows repurposes them before it pages the side
++// copies out. Trade-off: the next large prompt may read them back from the disk. VirtualUnlock on pages that are not
++// locked removes them from the working set.
++static bool ggml_backend_sched_srhpm_release_enabled() {
++    static const bool enabled = [] {
++        const char * lut = getenv("SRHPM_IQ3_LUT");
++        const char * rel = getenv("SRHPM_RELEASE_ORIGINALS");
++        return lut != nullptr && atoi(lut) >= 1 && rel != nullptr && atoi(rel) >= 1;
++    }();
++    return enabled;
++}
++
++static std::vector<const struct ggml_tensor *> g_srhpm_uploaded;
++static bool                                     g_srhpm_uploaded_now = false;
++
++static void ggml_backend_sched_srhpm_release(const struct ggml_tensor * t) {
++    if (!ggml_backend_sched_srhpm_release_enabled() || t->data == NULL || ggml_n_dims(t) != 3 ||
++        (t->type != GGML_TYPE_IQ3_XXS && t->type != GGML_TYPE_IQ3_S)) {
++        return;
++    }
++    g_srhpm_uploaded_now = true;
++    if (std::find(g_srhpm_uploaded.begin(), g_srhpm_uploaded.end(), t) == g_srhpm_uploaded.end()) {
++        g_srhpm_uploaded.push_back(t);
++    }
++}
++
++// called after the splits of a graph have been computed
++static void ggml_backend_sched_srhpm_release_pending() {
++    if (g_srhpm_uploaded_now || g_srhpm_uploaded.empty()) {
++        g_srhpm_uploaded_now = false;
++        return;
++    }
++    for (const struct ggml_tensor * t : g_srhpm_uploaded) {
++#if defined(_WIN32)
++        VirtualUnlock(t->data, ggml_nbytes(t));
++#elif defined(__linux__) && defined(MADV_COLD)
++        const uintptr_t page = 4096;
++        const uintptr_t a    = ((uintptr_t) t->data + page - 1) & ~(page - 1);
++        const uintptr_t b    = ((uintptr_t) t->data + ggml_nbytes(t)) & ~(page - 1);
++        if (b > a) {
++            madvise((void *) a, b - a, MADV_COLD);
++        }
++#endif
++    }
++    g_srhpm_uploaded.clear();
++}
++
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+     const int split_backend_id = split->backend_id;
+@@ -2202,6 +2255,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+ 
+     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
++        // uploads from pageable host memory have read the source when the call returns
++        ggml_backend_sched_srhpm_release(input);
+         return false;
+     }
+ 
+@@ -2215,6 +2270,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+             ggml_backend_synchronize(split_backend);
+         }
+         ggml_backend_tensor_copy(input, input_cpy);
++        if (ggml_backend_sched_is_host_weight(input)) {
++            ggml_backend_sched_srhpm_release(input);
++        }
+     }
+     return false;
+ }
+@@ -2371,6 +2429,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
++    ggml_backend_sched_srhpm_release_pending();
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index af1cebad..2bc37188 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -6405,3 +6405,24 @@ void ggml_gemm_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ 
+ #endif
+ }
++
++// SR-HPM: IQ4_NL 8x8 kernels with a caller-supplied 16-entry int8 table (IQ3_XXS / IQ3_S experts repacked as indices)
++void ggml_gemv_lut4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut) {
++#if defined(__AVX2__)
++    __m256i lutv = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) lut));
++    lutv = _mm256_permute2f128_si256(lutv, lutv, 0);
++    gemv_q4_b32_8x8_q8_0_lut_avx<block_iq4_nlx8>(n, s, bs, vx, vy, nr, nc, lutv);
++#else
++    ggml_gemv_lut4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc, lut);
++#endif
++}
++
++void ggml_gemm_lut4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut) {
++#if defined(__AVX2__) || defined(__AVX512F__)
++    __m256i lutv = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) lut));
++    lutv = _mm256_permute2f128_si256(lutv, lutv, 0);
++    gemm_q4_b32_8x8_q8_0_lut_avx<block_iq4_nlx8>(n, s, bs, vx, vy, nr, nc, lutv);
++#else
++    ggml_gemm_lut4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc, lut);
++#endif
++}
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index f515c577..d97081ed 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -15,6 +15,25 @@
+ #include <cstring>
+ #include <cassert>
+ #include <cstdio>  // for GGML_ASSERT
++#include <cstdlib>
++#include <algorithm>
++#include <atomic>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++
++#ifdef _WIN32
++#    ifndef WIN32_LEAN_AND_MEAN
++#        define WIN32_LEAN_AND_MEAN
++#    endif
++#    ifndef NOMINMAX
++#        define NOMINMAX
++#    endif
++#    include <windows.h>
++#elif defined(__linux__)
++#    include <sys/mman.h>
++#endif
++#include <vector>
+ 
+ #include "repack.h"
+ 
+@@ -2316,6 +2335,89 @@ void ggml_gemm_iq4_nl_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs
+     }
+ }
+ 
++// SR-HPM: as the iq4_nl 8x8 generic kernels with a caller-supplied 16-entry table
++void ggml_gemv_lut4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut) {
++    const int qk = QK8_0;
++    const int nb = n / qk;
++    const int ncols_interleaved = 8;
++    const int blocklen = 8;
++
++    assert(nr == 1);
++    assert(n % qk == 0);
++    assert(nc % ncols_interleaved == 0);
++
++    UNUSED(bs);
++    UNUSED(nr);
++
++    float sumf[8];
++    int sumi;
++
++    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
++    for (int x = 0; x < nc / ncols_interleaved; x++) {
++        const block_iq4_nlx8 * b_ptr = (const block_iq4_nlx8 *) vx + (x * nb);
++
++        for (int j = 0; j < ncols_interleaved; j++) sumf[j] = 0.0;
++        for (int l = 0; l < nb; l++) {
++            for (int k = 0; k < (qk / (2 * blocklen)); k++) {
++                for (int j = 0; j < ncols_interleaved; j++) {
++                    sumi = 0;
++                    for (int i = 0; i < blocklen; ++i) {
++                        const int v0 = lut[b_ptr[l].qs[k * ncols_interleaved * blocklen + j * blocklen + i] & 0x0F];
++                        const int v1 = lut[b_ptr[l].qs[k * ncols_interleaved * blocklen + j * blocklen + i] >> 4];
++                        sumi += ((v0 * a_ptr[l].qs[k * blocklen + i]) + (v1 * a_ptr[l].qs[k * blocklen + i + qk / 2]));
++                    }
++                    sumf[j] += sumi * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d);
++                }
++            }
++        }
++        for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
++    }
++}
++
++void ggml_gemm_lut4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut) {
++    const int qk = QK8_0;
++    const int nb = n / qk;
++    const int ncols_interleaved = 8;
++    const int blocklen = 8;
++
++    assert(n % qk == 0);
++    assert(nr % 4 == 0);
++    assert(nc % ncols_interleaved == 0);
++
++    float sumf[4][8];
++    int sumi;
++
++    for (int y = 0; y < nr / 4; y++) {
++        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + (y * nb);
++        for (int x = 0; x < nc / ncols_interleaved; x++) {
++            const block_iq4_nlx8 * b_ptr = (const block_iq4_nlx8 *) vx + (x * nb);
++            for (int m = 0; m < 4; m++) {
++                for (int j = 0; j < ncols_interleaved; j++) sumf[m][j] = 0.0;
++            }
++            for (int l = 0; l < nb; l++) {
++                for (int k = 0; k < (qk / (2 * blocklen)); k++) {
++                    for (int m = 0; m < 4; m++) {
++                        for (int j = 0; j < ncols_interleaved; j++) {
++                            sumi = 0;
++                            for (int i = 0; i < blocklen; ++i) {
++                                const int v0 = lut[b_ptr[l].qs[k * ncols_interleaved * blocklen + j * blocklen + i] & 0x0F];
++                                const int v1 = lut[b_ptr[l].qs[k * ncols_interleaved * blocklen + j * blocklen + i] >> 4];
++                                sumi += ((v0 * a_ptr[l].qs[k * 4 * blocklen + m * blocklen + i]) +
++                                         (v1 * a_ptr[l].qs[k * 4 * blocklen + m * blocklen + i + qk / 2 * 4]));
++                            }
++                            sumf[m][j] += sumi * GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * GGML_CPU_FP16_TO_FP32(a_ptr[l].d[m]);
++                        }
++                    }
++                }
++            }
++            for (int m = 0; m < 4; m++) {
++                for (int j = 0; j < ncols_interleaved; j++)
++                    s[(y * 4 + m) * bs + x * ncols_interleaved + j] = sumf[m][j];
++            }
++        }
++    }
++}
++
+ void ggml_gemm_mxfp4_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+     const int qk = QK8_0;
+     const int nb = n / qk;
+@@ -4925,9 +5027,434 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+     }
+ };
+ 
++
++// SR-HPM: IQ3_XXS / IQ3_S MoE experts as 4-bit table indices (opt-in, SRHPM_IQ3_LUT=1).
++// Every 32-weight sub-block of IQ3_XXS is scale * {+-4, +-12, ..., +-62} and of IQ3_S scale * {+-1, +-3, ..., +-15}:
++// 16 signed values, so a 4-bit index into a table holds it exactly (only the scale is rounded to fp16, < 0.05 %).
++// Stored as block_iq4_nlx8 (8 rows interleaved, 4.5 bpw instead of 3.06 / 3.44) and multiplied with the AVX2
++// IQ4_NL kernels and that table: no per-weight grid lookups, ~2x faster per (expert, token).
++static const int8_t srhpm_lut_iq3_xxs[16] = { 4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62 };
++static const int8_t srhpm_lut_iq3_s[16]   = { 1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15 };
++
++static size_t srhpm_lut4_row_size(int64_t ne0) {
++    return (size_t) (ne0 / QK4_NL) * sizeof(block_iq4_nl);
++}
++
++// scale of 32-weight sub-block ib32 of a superblock: weight = scale * table value
++static float srhpm_iq3_block_scale(ggml_type type, const void * sb, int ib32) {
++    if (type == GGML_TYPE_IQ4_XS) {
++        const block_iq4_xs * b = (const block_iq4_xs *) sb;
++        const int ls = ((b->scales_l[ib32/2] >> 4*(ib32 & 1)) & 0xf) | (((b->scales_h >> 2*ib32) & 3) << 4);
++        return GGML_CPU_FP16_TO_FP32(b->d) * (ls - 32);
++    }
++    if (type == GGML_TYPE_IQ3_XXS) {
++        const block_iq3_xxs * b = (const block_iq3_xxs *) sb;
++        uint32_t aux32;
++        memcpy(&aux32, b->qs + QK_K/4 + 4*ib32, sizeof(aux32));
++        return GGML_CPU_FP16_TO_FP32(b->d) * (0.5f + (aux32 >> 28)) * 0.5f;
++    }
++    const block_iq3_s * b = (const block_iq3_s *) sb;
++    return GGML_CPU_FP16_TO_FP32(b->d) * (1 + 2*((b->scales[ib32/2] >> 4*(ib32 & 1)) & 0xf));
++}
++
++// writes the repacked rows of t (from data, in t's own type) to out
++static int srhpm_repack_iq3_lut4(const struct ggml_tensor * t, const void * data, size_t data_size, const int8_t * lut, void * out) {
++    const ggml_type type    = t->type;
++    const int64_t   ne0     = t->ne[0];
++    const int64_t   nrow    = ggml_nrows(t);
++    const int64_t   nsb     = ne0 / QK_K;
++    const int64_t   nb32    = ne0 / QK4_NL;
++    const size_t    sb_size = ggml_type_size(type);
++
++    GGML_ASSERT(type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS);
++    GGML_ASSERT(data_size == (size_t) nrow * nsb * sb_size);
++    if (t->ne[1] % 8 != 0 || ne0 % QK_K != 0) {
++        return -1;
++    }
++
++    // table value -> index
++    int8_t inv[256];
++    memset(inv, -1, sizeof(inv));
++    for (int j = 0; j < 16; j++) {
++        inv[lut[j] + 128] = (int8_t) j;
++    }
++
++    const ggml_to_float_t to_float = ggml_get_type_traits(type)->to_float;
++    block_iq4_nlx8 * dst = (block_iq4_nlx8 *) out;
++
++    // 8-row groups split across threads: the model loader calls this for ~13 GB of experts
++    const int64_t n_groups = nrow / 8;
++    const int     n_thr    = (int) std::max<int64_t>(1, std::min<int64_t>(n_groups, std::thread::hardware_concurrency()));
++    std::atomic<int> bad{ 0 };
++
++    auto work = [&](int ith) {
++        std::vector<float> vals((size_t) 8 * QK_K);
++        const char *       sb[8];
++        block_iq4_nl       tmp[8];
++        for (int64_t grp = ith; grp < n_groups; grp += n_thr) {
++            const int64_t r0 = grp * 8;
++            for (int64_t isb = 0; isb < nsb; isb++) {
++                for (int i = 0; i < 8; i++) {
++                    sb[i] = (const char *) data + ((r0 + i) * nsb + isb) * sb_size;
++                    to_float(sb[i], vals.data() + i * QK_K, QK_K);
++                }
++                for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
++                    for (int i = 0; i < 8; i++) {
++                        const float   scale = srhpm_iq3_block_scale(type, sb[i], ib32);
++                        const float   id    = scale != 0.0f ? 1.0f / scale : 0.0f;
++                        const float * v     = vals.data() + i * QK_K + ib32 * 32;
++                        tmp[i].d = GGML_CPU_FP32_TO_FP16(scale);
++                        uint8_t idx[32];
++                        for (int k = 0; k < 32; k++) {
++                            const int q = scale != 0.0f ? (int) nearbyintf(v[k] * id) : lut[0];
++                            const int j = (q >= -128 && q < 128) ? inv[q + 128] : -1;
++                            if (j < 0) {
++                                bad.store(q == 0 ? 1000 : q);
++                                idx[k] = 0;
++                            } else {
++                                idx[k] = (uint8_t) j;
++                            }
++                        }
++                        for (int k = 0; k < 16; k++) {
++                            tmp[i].qs[k] = idx[k] | (idx[k + 16] << 4);
++                        }
++                    }
++                    dst[grp * nb32 + isb * (QK_K/32) + ib32] = make_block_iq4_nlx8(tmp, 8);
++                }
++            }
++        }
++    };
++
++    std::vector<std::thread> threads;
++    for (int ith = 1; ith < n_thr; ith++) {
++        threads.emplace_back(work, ith);
++    }
++    work(0);
++    for (auto & th : threads) {
++        th.join();
++    }
++
++    if (bad.load() != 0) {
++        GGML_LOG_ERROR("%s: %s: value %d not in the table\n", __func__, t->name, bad.load());
++        return -1;
++    }
++    return 0;
++}
++
++// MUL_MAT_ID with experts in that layout. Per expert, groups of 4 tokens go through the 4-row GEMM (their q8_0
++// activations gathered and interleaved as block_q8_0x4, results scattered back) and the remaining 1-3 through GEMV.
++// once a side copy exists the CPU never reads the original again (only the GPU op offload of long prompts does):
++// optionally drop its pages from the working set so that, under memory pressure, Windows repurposes these clean
++// file-backed pages instead of writing the side copies out to the page file. VirtualUnlock on pages that are not locked
++// removes them from the working set (documented); they stay in the standby list as file cache.
++static void srhpm_release_original(const void * data, size_t size) {
++    // opt-in (SRHPM_RELEASE_ORIGINALS=1): it keeps the side copies in RAM under memory pressure, but the first large
++    // prompt (GPU path) then reads the originals back from the disk
++    static const bool enabled = [] {
++        const char * e = getenv("SRHPM_RELEASE_ORIGINALS");
++        return e != nullptr && atoi(e) >= 1;
++    }();
++    if (!enabled) {
++        return;
++    }
++#ifdef _WIN32
++    VirtualUnlock((LPVOID) data, size);
++#elif defined(MADV_COLD)
++    const uintptr_t page = 4096;
++    const uintptr_t a    = ((uintptr_t) data + page - 1) & ~(page - 1);
++    const uintptr_t b    = ((uintptr_t) data + size) & ~(page - 1);
++    if (b > a) {
++        madvise((void *) a, b - a, MADV_COLD);
++    }
++#else
++    GGML_UNUSED(data);
++    GGML_UNUSED(size);
++#endif
++}
++
++// side copies of mapped IQ3 experts (hybrid mode), keyed by the address of the original weights
++struct srhpm_side_entry {
++    ggml_type type;
++    int64_t   ne[3];
++    char      name[GGML_MAX_NAME];
++    size_t    size;
++    char *    data;
++};
++static std::mutex & srhpm_side_mu() {
++    static std::mutex mu;
++    return mu;
++}
++static std::unordered_map<const void *, srhpm_side_entry> & srhpm_side_copies() {
++    static std::unordered_map<const void *, srhpm_side_entry> copies;
++    return copies;
++}
++
++class srhpm_iq3_lut4_traits : public tensor_traits_base {
++    const int8_t * lut;
++
++    struct row_map {
++        int32_t i1;  // slot (expert-used index)
++        int32_t i2;  // token
++    };
++
++    struct layout {
++        size_t src1_q, maps, gath, out, total;
++    };
++
++    static layout get_layout(const ggml_tensor * op) {
++        const ggml_tensor * src0 = op->src[0];
++        const ggml_tensor * src1 = op->src[1];
++        const ggml_tensor * ids  = op->src[2];
++        const size_t  nbw1   = ggml_row_size(GGML_TYPE_Q8_0, src1->ne[0]);
++        const int64_t n_as   = src0->ne[2];
++        const int64_t n_tok  = src1->ne[2];
++        const int64_t n_rows = ids->ne[0] * ids->ne[1];
++        layout l;
++        l.src1_q = 0;
++        l.maps   = l.src1_q + GGML_PAD(nbw1 * ggml_nrows(src1), 64);
++        l.gath   = l.maps   + GGML_PAD(2 * n_as * sizeof(int64_t) + n_as * n_tok * sizeof(row_map), 64);
++        l.out    = l.gath   + GGML_PAD(nbw1 * n_rows, 64);
++        l.total  = l.out    + GGML_PAD(sizeof(float) * src0->ne[1] * n_rows, 64);
++        return l;
++    }
++
++    // repacked copy of a weight that stays in its original format in a host buffer, so that the GPU can still
++    // take the large batches (op offload reads the original); built at the first use, kept for the process.
++    // Model weights are immutable, so a hit is checked by name, type and shape only: reading the original bytes
++    // (a signature) would fault their pages back in from the file on every op once the OS has trimmed them.
++    // Tests that free and reallocate weights at the same address call ggml_srhpm_clear_side_copies().
++    const char * side_copy(const ggml_tensor * t) const {
++        std::lock_guard<std::mutex> lock(srhpm_side_mu());
++        auto & copies = srhpm_side_copies();
++        auto it = copies.find(t->data);
++        if (it != copies.end()) {
++            const srhpm_side_entry & e = it->second;
++            if (e.type == t->type && e.ne[0] == t->ne[0] && e.ne[1] == t->ne[1] && e.ne[2] == t->ne[2] &&
++                strncmp(e.name, t->name, sizeof(e.name)) == 0) {
++                return e.data;
++            }
++            ggml_aligned_free(e.data, e.size);
++            copies.erase(it);
++        }
++        const size_t size = ggml_nrows(t) * srhpm_lut4_row_size(t->ne[0]);
++        char * p = (char *) ggml_aligned_malloc(size);
++        GGML_ASSERT(p != nullptr);
++        const int rc = srhpm_repack_iq3_lut4(t, t->data, ggml_nbytes(t), lut, p);
++        GGML_ASSERT(rc == 0);
++        srhpm_release_original(t->data, ggml_nbytes(t));
++        srhpm_side_entry e = { t->type, { t->ne[0], t->ne[1], t->ne[2] }, {}, size, p };
++        strncpy(e.name, t->name, sizeof(e.name) - 1);
++        copies[t->data] = e;
++        return p;
++    }
++
++  public:
++    explicit srhpm_iq3_lut4_traits(const int8_t * lut) : lut(lut) {}
++
++    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
++        if (op->op != GGML_OP_MUL_MAT_ID) {
++            return false;
++        }
++        size = get_layout(op).total + 64;
++        return true;
++    }
++
++    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
++        if (op->op != GGML_OP_MUL_MAT_ID) {
++            return false;
++        }
++        forward_mul_mat_id(params, op);
++        return true;
++    }
++
++    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
++        GGML_LOG_DEBUG("%s: repack tensor %s with %s as 4-bit table indices 8x8\n", __func__, t->name,
++                       ggml_type_name(t->type));
++        return srhpm_repack_iq3_lut4(t, data, data_size, lut, t->data);
++    }
++
++    void forward_mul_mat_id(ggml_compute_params * params, ggml_tensor * op) {
++        const ggml_tensor * src0 = op->src[0];
++        const ggml_tensor * src1 = op->src[1];
++        const ggml_tensor * ids  = op->src[2];
++        ggml_tensor *       dst  = op;
++
++        GGML_TENSOR_BINARY_OP_LOCALS
++
++        const int ith = params->ith;
++        const int nth = params->nth;
++
++        GGML_ASSERT(nb10 == ggml_type_size(src1->type));
++        GGML_ASSERT(nb0 == sizeof(float));
++        GGML_ASSERT(nb0 <= nb1 && nb1 <= nb2 && nb2 <= nb3);
++        GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne3 == 1);
++        GGML_ASSERT(src1->type == GGML_TYPE_F32);
++
++        const int     n_ids = ids->ne[0];
++        const int64_t n_as  = ne02;
++
++        const size_t nbw1 = ggml_row_size(GGML_TYPE_Q8_0, ne10);
++        const size_t nbw2 = nbw1 * ne11;
++
++        // repacked expert layout: 8-row groups of block_iq4_nlx8
++        const size_t nb01r = srhpm_lut4_row_size(ne00);
++        const size_t nb02r = nb01r * ne01;
++
++        const layout lay = get_layout(op);
++        GGML_ASSERT(params->wsize >= lay.total + sizeof(const char *));
++
++        char *    wdata  = (char *) params->wdata;
++        char *    w_src1 = wdata + lay.src1_q;
++        int64_t * counts = (int64_t *) (wdata + lay.maps);  // [n_as] tokens per expert
++        int64_t * offs   = counts + n_as;                   // [n_as] first gathered row of each expert
++        row_map * rows   = (row_map *) (offs + n_as);       // [n_as][ne12]
++        char *    w_gath = wdata + lay.gath;
++        float *   w_out  = (float *) (wdata + lay.out);
++
++        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
++
++        for (int64_t i12 = 0; i12 < ne12; ++i12) {
++            for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
++                from_float((float *) ((char *) src1->data + i12 * nb12 + i11 * nb11),
++                           (void *) (w_src1 + i12 * nbw2 + i11 * nbw1), ne10);
++            }
++        }
++
++        // experts in the CPU_REPACK buffer are repacked in place; mapped (host) weights have a side copy, looked up
++        // once per op by thread 0 and passed to the others in the spare bytes after the work layout
++        const char ** base_slot = (const char **) (wdata + lay.total);
++        if (ith == 0) {
++            *base_slot = src0->buffer && src0->buffer->buft == ggml_backend_cpu_repack_buffer_type()
++                             ? (const char *) src0->data
++                             : side_copy(src0);
++            memset(counts, 0, n_as * sizeof(int64_t));
++            for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
++                for (int32_t id = 0; id < n_ids; ++id) {
++                    const int32_t i02 =
++                        *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
++                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
++                    if (i02 == -1) {
++                        memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne0 * sizeof(float));
++                        continue;
++                    }
++                    rows[i02 * ne12 + counts[i02]] = { id, iid1 };
++                    counts[i02] += 1;
++                }
++            }
++            int64_t off = 0;
++            for (int64_t e = 0; e < n_as; e++) {
++                offs[e] = off;
++                off += counts[e] - counts[e] % 4;
++            }
++        }
++
++        ggml_barrier(params->threadpool);
++        const char * base = *base_slot;
++
++        // gather the q8_0 rows of each full group of 4 tokens of an expert as block_q8_0x4 (8-byte interleave)
++        const int64_t nb32 = ne10 / QK8_0;
++        bool any_gemm = false;
++        {
++            int64_t g_all = 0;
++            for (int64_t e = 0; e < n_as; e++) {
++                const int64_t ng = counts[e] / 4;
++                any_gemm |= ng > 0;
++                for (int64_t g = 0; g < ng; g++, g_all++) {
++                    if (g_all % nth != ith) {
++                        continue;
++                    }
++                    const block_q8_0 * a[4];
++                    for (int m = 0; m < 4; m++) {
++                        const row_map rm = rows[e * ne12 + 4 * g + m];
++                        a[m] = (const block_q8_0 *) (w_src1 + (rm.i1 % ne11) * nbw1 + rm.i2 * nbw2);
++                    }
++                    block_q8_0x4 * out = (block_q8_0x4 *) (w_gath + (offs[e] + 4 * g) * nbw1);
++                    for (int64_t l = 0; l < nb32; l++) {
++                        for (int m = 0; m < 4; m++) {
++                            out[l].d[m] = a[m][l].d;
++                        }
++                        for (int c = 0; c < 16; c++) {
++                            memcpy(out[l].qs + c * 8, a[c % 4][l].qs + (c / 4) * 8, 8);
++                        }
++                    }
++                }
++            }
++        }
++        if (any_gemm) {
++            ggml_barrier(params->threadpool);
++        }
++
++        for (int64_t e = 0; e < n_as; ++e) {
++            const int64_t cnt = counts[e];
++            if (cnt == 0) {
++                continue;
++            }
++            const char * src0_cur = base + e * nb02r;
++
++            int64_t c0 = (ith * ne01) / nth;
++            int64_t c1 = ((ith + 1) * ne01) / nth;
++            c0 = (c0 % 8) ? c0 + 8 - (c0 % 8) : c0;
++            c1 = (c1 % 8) ? c1 + 8 - (c1 % 8) : c1;
++            c1 = MIN(c1, ne01);
++            if (c0 >= c1) {
++                continue;
++            }
++
++            const int64_t c4 = cnt - cnt % 4;
++            if (c4 > 0) {
++                float * out = w_out + offs[e] * ne01;
++                ggml_gemm_lut4_8x8_q8_0(ne00, out + c0, ne01, src0_cur + c0 * nb01r, w_gath + offs[e] * nbw1,
++                                        (int) c4, (int) (c1 - c0), lut);
++                for (int64_t r = 0; r < c4; r++) {
++                    const row_map rm = rows[e * ne12 + r];
++                    memcpy((float *) ((char *) dst->data + rm.i1 * nb1 + rm.i2 * nb2) + c0, out + r * ne01 + c0,
++                           (c1 - c0) * sizeof(float));
++                }
++            }
++            for (int64_t r = c4; r < cnt; r++) {
++                const row_map rm = rows[e * ne12 + r];
++                const char * src1_col = w_src1 + (rm.i1 % ne11) * nbw1 + rm.i2 * nbw2;
++                ggml_gemv_lut4_8x8_q8_0(ne00, (float *) ((char *) dst->data + rm.i1 * nb1 + rm.i2 * nb2) + c0, ne01,
++                                        src0_cur + c0 * nb01r, src1_col, 1, (int) (c1 - c0), lut);
++            }
++        }
++    }
++};
++
++// SRHPM_IQ3_LUT=1: IQ3_XXS / IQ3_S experts; =2: also IQ4_XS experts (same IQ4_NL table, 4.25 -> 4.5 bpw)
++static int srhpm_iq3_lut4_level() {
++    static const int level = [] {
++        const char * e = getenv("SRHPM_IQ3_LUT");
++        return e != nullptr ? atoi(e) : 0;
++    }();
++    return level;
++}
++
++static bool srhpm_iq3_lut4_applies(const struct ggml_tensor * t) {
++    const int  level = srhpm_iq3_lut4_level();
++    const bool type_ok = ((t->type == GGML_TYPE_IQ3_XXS || t->type == GGML_TYPE_IQ3_S) && level >= 1) ||
++                         (t->type == GGML_TYPE_IQ4_XS && level >= 2);
++    return type_ok && ggml_n_dims(t) == 3 && t->ne[1] % 8 == 0 && t->ne[0] % QK_K == 0 && ggml_cpu_has_avx2();
++}
++
++static const tensor_traits_base * srhpm_iq3_lut4_get_traits(const struct ggml_tensor * t) {
++    static const srhpm_iq3_lut4_traits xxs(srhpm_lut_iq3_xxs);
++    static const srhpm_iq3_lut4_traits s3(srhpm_lut_iq3_s);
++    static const srhpm_iq3_lut4_traits xs4(kvalues_iq4nl);
++    switch (t->type) {
++        case GGML_TYPE_IQ3_XXS: return &xxs;
++        case GGML_TYPE_IQ3_S:   return &s3;
++        default:                return &xs4;
++    }
++}
++
+ }  // namespace ggml::cpu::repack
+ 
+ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
++    if (ggml::cpu::repack::srhpm_iq3_lut4_applies(cur)) {
++        return ggml::cpu::repack::srhpm_iq3_lut4_get_traits(cur);
++    }
++
+     // instance for Q1_0
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
+@@ -5203,6 +5730,16 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
+     return buffer;
+ }
+ 
++// SR-HPM: IQ3 experts repacked as 4-bit table indices take 4.5 bpw instead of 3.06 / 3.44
++static size_t ggml_backend_cpu_repack_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
++    if (ggml::cpu::repack::srhpm_iq3_lut4_applies(tensor)) {
++        return ggml_nrows(tensor) * ggml::cpu::repack::srhpm_lut4_row_size(tensor->ne[0]);
++    }
++    return ggml_nbytes(tensor);
++
++    GGML_UNUSED(buft);
++}
++
+ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+     return TENSOR_ALIGNMENT;
+ 
+@@ -5253,6 +5790,13 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
+             }
+         }
++        // SR-HPM: IQ3 experts left in their original format in a host weight buffer (mmap, so that the GPU can
++        // take the large batches) get a repacked side copy for the batches that stay on the CPU
++        if (op->op == GGML_OP_MUL_MAT_ID && op->src[0]->buffer && op->src[1]->type == GGML_TYPE_F32 &&
++                ggml_backend_buffer_get_usage(op->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++                ggml_backend_buffer_is_host(op->src[0]->buffer) && srhpm_iq3_lut4_applies(op->src[0])) {
++            return (ggml::cpu::tensor_traits *) srhpm_iq3_lut4_get_traits(op->src[0]);
++        }
+         return nullptr;
+     }
+ };
+@@ -5266,7 +5810,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+                            /* .alloc_buffer_n       = */ nullptr,
+                            /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
+                            /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
+-                           /* .get_alloc_size       = */ nullptr,  // defaults to ggml_nbytes
++                           /* .get_alloc_size       = */ ggml_backend_cpu_repack_buffer_type_get_alloc_size,
+                            /* .get_alloc_size_n     = */ NULL,
+                            /* .is_host              = */ nullptr,
+                            },
+@@ -5276,3 +5820,15 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+ 
+     return &ggml_backend_cpu_buffer_type_repack;
+ }
++
++// SR-HPM: drop the side copies of mapped IQ3 experts (for tests that free and reallocate weights at the same address)
++extern "C" {
++GGML_BACKEND_API void ggml_srhpm_clear_side_copies(void);
++}
++void ggml_srhpm_clear_side_copies(void) {
++    std::lock_guard<std::mutex> lock(ggml::cpu::repack::srhpm_side_mu());
++    for (auto & kv : ggml::cpu::repack::srhpm_side_copies()) {
++        ggml_aligned_free(kv.second.data, kv.second.size);
++    }
++    ggml::cpu::repack::srhpm_side_copies().clear();
++}
+diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
+index fc6715c3..8ae1c42a 100644
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -253,6 +253,13 @@ void ggml_gemm_q2_K_16x1_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
+ void ggml_gemm_iq4_nl_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ #endif
+ 
++// SR-HPM: 8x8-interleaved blocks of 32 4-bit indices into a 16-entry int8 table with one fp16 scale per block
++// (block_iq4_nlx8 layout with a caller-supplied table); used for IQ3_XXS / IQ3_S experts repacked without loss
++void ggml_gemv_lut4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut);
++void ggml_gemm_lut4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut);
++void ggml_gemv_lut4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut);
++void ggml_gemm_lut4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc, const int8_t * lut);
++
+ #if defined(__cplusplus)
+ } // extern "C"
+ #endif
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d5..98b3e73c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -372,6 +372,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
+ endif()
+ 
+ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
++llama_build(test-srhpm-lut.cpp LINK ggml Threads::Threads)
+ 
+ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+ llama_build_and_test(test-sleep.cpp LINK ggml)
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 93234dec..87200d55 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -16038,6 +16038,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     std::vector<std::unique_ptr<test_case>> test_cases;
+ 
++    // SR-HPM: Qwen4-35B-A3B routed experts (256 experts, 8 used, d_model 2048, expert FFN 512) at the batch sizes of
++    // decode and of short chat turns; select with -p 'n_mats=256'
++    for (ggml_type t : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0,
++                        GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
++        for (int n : {1, 5, 17, 60}) {
++            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));  // gate/up
++            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));  // down
++        }
++    }
++
+     test_cases.emplace_back(new test_timestep_embedding());
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
+     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {65, 1, 1, 1}, 1, 10000));
+diff --git a/tests/test-srhpm-lut.cpp b/tests/test-srhpm-lut.cpp
+new file mode 100644
+index 00000000..0ffb8636
+--- /dev/null
++++ b/tests/test-srhpm-lut.cpp
+@@ -0,0 +1,237 @@
++// SR-HPM: IQ3_XXS / IQ3_S MoE experts repacked as 4-bit table indices (CPU_REPACK buffer, SRHPM_IQ3_LUT=1)
++// against the stock kernels on the same weights: accuracy against an f32 reference and time per MUL_MAT_ID at the
++// shapes of Qwen4-35B-A3B (256 experts, 8 used, d_model 2048, expert FFN 512).
++//
++// usage: set SRHPM_IQ3_LUT=1 (or 2, to include IQ4_XS) & test-srhpm-lut [n_threads]
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
++#include <random>
++#include <vector>
++
++// SR-HPM test hook in ggml-cpu: side copies are keyed by the weights' address, which freed test buffers reuse
++extern "C" {
++GGML_BACKEND_API void ggml_srhpm_clear_side_copies(void);
++}
++
++static ggml_backend_buffer_type_t repack_buft() {
++    ggml_backend_reg_t reg = ggml_backend_cpu_reg();
++    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
++    auto get_extra = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
++    if (!get_extra) {
++        return nullptr;
++    }
++    for (ggml_backend_buffer_type_t * p = get_extra(dev); p && *p; ++p) {
++        if (strcmp(ggml_backend_buft_name(*p), "CPU_REPACK") == 0) {
++            return *p;
++        }
++    }
++    return nullptr;
++}
++
++static double nmse(const std::vector<float> & a, const std::vector<float> & ref) {
++    double num = 0, den = 0;
++    for (size_t i = 0; i < a.size(); i++) {
++        num += (a[i] - ref[i]) * (double) (a[i] - ref[i]);
++        den += ref[i] * (double) ref[i];
++    }
++    return num / den;
++}
++
++struct result {
++    double ms_stock, ms_lut, ms_hyb, nmse_stock, nmse_lut, nmse_between, nmse_hyb;
++};
++
++// type: expert weight type; K x N experts, n_as of them (n_uniq distinct, repeated), T tokens, n_used per token;
++// bcast: src1 has one row per token (gate/up) instead of one per slot (down)
++static result run(ggml_backend_t backend, ggml_type type, int K, int N, int n_as, int n_uniq, int n_used, int T,
++                  bool bcast, int reps, bool truth) {
++    std::mt19937 rng(42);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++
++    // weights: quantize n_uniq experts, repeat them up to n_as
++    std::vector<float> wf((size_t) K * N * n_uniq);
++    for (auto & v : wf) v = nd(rng) * 0.02f;
++    const size_t row_sz = ggml_row_size(type, K);
++    std::vector<uint8_t> wq_uniq(row_sz * N * n_uniq);
++    ggml_quantize_chunk(type, wf.data(), wq_uniq.data(), 0, (int64_t) N * n_uniq, K, nullptr);
++    std::vector<uint8_t> wq(row_sz * N * n_as);
++    for (int e = 0; e < n_as; e++) {
++        memcpy(wq.data() + (size_t) e * row_sz * N, wq_uniq.data() + (size_t) (e % n_uniq) * row_sz * N, row_sz * N);
++    }
++
++    const int ne11 = bcast ? 1 : n_used;
++    std::vector<float> bf((size_t) K * ne11 * T);
++    for (auto & v : bf) v = nd(rng);
++    std::vector<int32_t> ids((size_t) n_used * T);
++    std::vector<int> perm(n_as);
++    for (int t = 0; t < T; t++) {
++        std::iota(perm.begin(), perm.end(), 0);
++        std::shuffle(perm.begin(), perm.end(), rng);
++        for (int k = 0; k < n_used; k++) ids[t * n_used + k] = perm[k];
++    }
++
++    ggml_init_params ip = { 16 * ggml_tensor_overhead() + 5 * ggml_graph_overhead(), nullptr, true };
++    ggml_context * ctx_w = ggml_init(ip);  // expert weights in CPU_REPACK
++    ggml_context * ctx   = ggml_init(ip);  // the rest in plain CPU memory
++    ggml_context * ctx_h = ggml_init(ip);  // expert weights in a plain CPU buffer marked as model weights (hybrid)
++
++    ggml_tensor * as_lut   = ggml_new_tensor_3d(ctx_w, type, K, N, n_as);
++    ggml_tensor * as_stock = ggml_new_tensor_3d(ctx, type, K, N, n_as);
++    ggml_tensor * as_hyb   = ggml_new_tensor_3d(ctx_h, type, K, N, n_as);
++    ggml_tensor * as_f32   = truth ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, N, n_as) : nullptr;
++    ggml_tensor * b        = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, T);
++    ggml_tensor * id       = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, T);
++
++    ggml_tensor * out_lut   = ggml_mul_mat_id(ctx, as_lut, b, id);
++    ggml_tensor * out_stock = ggml_mul_mat_id(ctx, as_stock, b, id);
++    ggml_tensor * out_hyb   = ggml_mul_mat_id(ctx, as_hyb, b, id);
++    ggml_tensor * out_f32   = truth ? ggml_mul_mat_id(ctx, as_f32, b, id) : nullptr;
++
++    ggml_cgraph * g_lut   = ggml_new_graph(ctx);
++    ggml_cgraph * g_stock = ggml_new_graph(ctx);
++    ggml_cgraph * g_f32   = ggml_new_graph(ctx);
++    ggml_cgraph * g_hyb   = ggml_new_graph(ctx);
++    ggml_build_forward_expand(g_hyb, out_hyb);
++    ggml_build_forward_expand(g_lut, out_lut);
++    ggml_build_forward_expand(g_stock, out_stock);
++    if (truth) ggml_build_forward_expand(g_f32, out_f32);
++
++    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft());
++    ggml_backend_buffer_t buf   = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
++    ggml_backend_buffer_t buf_h = ggml_backend_alloc_ctx_tensors_from_buft(ctx_h, ggml_backend_cpu_buffer_type());
++    if (!buf_w || !buf || !buf_h) {
++        fprintf(stderr, "allocation failed\n");
++        exit(1);
++    }
++
++    ggml_backend_tensor_set(as_lut, wq.data(), 0, wq.size());
++    ggml_backend_tensor_set(as_stock, wq.data(), 0, wq.size());
++    ggml_backend_buffer_set_usage(buf_h, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    ggml_backend_tensor_set(as_hyb, wq.data(), 0, wq.size());
++    if (truth) {
++        std::vector<float> deq((size_t) K * N * n_as);
++        ggml_get_type_traits(type)->to_float(wq.data(), deq.data(), (int64_t) K * N * n_as);
++        ggml_backend_tensor_set(as_f32, deq.data(), 0, deq.size() * sizeof(float));
++    }
++    ggml_backend_tensor_set(b, bf.data(), 0, bf.size() * sizeof(float));
++    ggml_backend_tensor_set(id, ids.data(), 0, ids.size() * sizeof(int32_t));
++
++    auto time_graph = [&](ggml_cgraph * g) {
++        ggml_backend_graph_compute(backend, g);  // warm-up
++        std::vector<double> ts;
++        for (int r = 0; r < reps; r++) {
++            // new experts every repetition, as in a forward pass through many layers: weights come from DRAM
++            for (int t = 0; t < T; t++) {
++                std::iota(perm.begin(), perm.end(), 0);
++                std::shuffle(perm.begin(), perm.end(), rng);
++                for (int k = 0; k < n_used; k++) ids[t * n_used + k] = perm[k];
++            }
++            ggml_backend_tensor_set(id, ids.data(), 0, ids.size() * sizeof(int32_t));
++            auto t0 = std::chrono::high_resolution_clock::now();
++            ggml_backend_graph_compute(backend, g);
++            ts.push_back(std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
++        }
++        std::sort(ts.begin(), ts.end());
++        return ts[ts.size() / 2];
++    };
++
++    result res{};
++    res.ms_stock = time_graph(g_stock);
++    res.ms_lut   = time_graph(g_lut);
++    ggml_backend_graph_compute(backend, g_hyb);  // builds the side copy
++    res.ms_hyb   = time_graph(g_hyb);
++
++    auto get = [](ggml_tensor * t) {
++        std::vector<float> v(ggml_nelements(t));
++        ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
++        return v;
++    };
++    ggml_backend_graph_compute(backend, g_stock);
++    ggml_backend_graph_compute(backend, g_lut);
++    ggml_backend_graph_compute(backend, g_hyb);
++    std::vector<float> o_lut = get(out_lut), o_stock = get(out_stock), o_hyb = get(out_hyb);
++    res.nmse_between = nmse(o_lut, o_stock);
++    res.nmse_hyb     = nmse(o_hyb, o_lut);  // same kernels and data: must be 0
++    if (truth) {
++        ggml_backend_graph_compute(backend, g_f32);
++        std::vector<float> o_f32 = get(out_f32);
++        res.nmse_lut   = nmse(o_lut, o_f32);
++        res.nmse_stock = nmse(o_stock, o_f32);
++    }
++
++    ggml_backend_buffer_free(buf_w);
++    ggml_backend_buffer_free(buf);
++    ggml_backend_buffer_free(buf_h);
++    ggml_srhpm_clear_side_copies();  // the next run may reuse the address of these weights
++    ggml_free(ctx_h);
++    ggml_free(ctx_w);
++    ggml_free(ctx);
++    return res;
++}
++
++int main(int argc, char ** argv) {
++    const int n_threads = argc > 1 ? atoi(argv[1]) : 8;
++    const char * env = getenv("SRHPM_IQ3_LUT");
++    if (!env || atoi(env) == 0) {
++        fprintf(stderr, "set SRHPM_IQ3_LUT=1 (otherwise both paths are the stock kernels)\n");
++        return 1;
++    }
++    if (!repack_buft()) {
++        fprintf(stderr, "no CPU_REPACK buffer type\n");
++        return 1;
++    }
++    ggml_backend_t backend = ggml_backend_cpu_init();
++    ggml_backend_cpu_set_n_threads(backend, n_threads);
++
++    bool ok = true;
++
++    // SRHPM_IQ3_LUT=2 also repacks IQ4_XS experts
++    std::vector<ggml_type> types = { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S };
++    if (atoi(env) >= 2) {
++        types.push_back(GGML_TYPE_IQ4_XS);
++    }
++
++    // accuracy: 16 experts, f32 reference, odd token counts to cover the GEMM groups of 4 and the GEMV tail
++    printf("accuracy (16 experts, 4 used; NMSE against the f32 product of the dequantized weights)\n");
++    for (ggml_type type : types) {
++        for (int T : { 1, 3, 7, 33 }) {
++            for (bool gate : { true, false }) {
++                const int K = gate ? 2048 : 512, N = gate ? 512 : 2048;
++                result r = run(backend, type, K, N, 16, 16, 4, T, gate, 1, true);
++                const bool pass = r.nmse_lut < 2 * r.nmse_stock + 1e-6 && r.nmse_hyb == 0.0;
++                ok &= pass;
++                printf("  %-8s %-4s T=%3d  nmse stock %.2e  lut %.2e  lut-vs-stock %.2e  hybrid-vs-lut %.1e  %s\n",
++                       ggml_type_name(type), gate ? "gate" : "down", T, r.nmse_stock, r.nmse_lut, r.nmse_between,
++                       r.nmse_hyb, pass ? "ok" : "FAIL");
++            }
++        }
++    }
++
++    // speed: 256 experts (16 distinct, repeated), 8 used, Qwen4 shapes
++    printf("speed (256 experts, 8 used, %d threads; median ms per MUL_MAT_ID)\n", n_threads);
++    for (ggml_type type : types) {
++        for (bool gate : { true, false }) {
++            for (int T : { 1, 5, 17, 60, 512 }) {
++                const int K = gate ? 2048 : 512, N = gate ? 512 : 2048;
++                result r = run(backend, type, K, N, 256, 16, 8, T, gate, T >= 512 ? 5 : 60, false);
++                printf("  %-8s %-4s T=%3d  stock %8.3f ms  lut %8.3f ms  x%.2f  hybrid %8.3f ms\n",
++                       ggml_type_name(type), gate ? "gate" : "down", T, r.ms_stock, r.ms_lut, r.ms_stock / r.ms_lut,
++                       r.ms_hyb);
++            }
++        }
++    }
++
++    ggml_backend_free(backend);
++    printf(ok ? "ALL OK\n" : "SOME FAILED\n");
++    return ok ? 0 : 1;
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 85eb49e1..69727ba2 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -268,6 +268,51 @@ struct server_batch {
+     }
+ };
+ 
++// SR-HPM: with SRHPM_CKPT_TAIL=N, a prompt rest of at most N tokens is decoded in one batch (no checkpoint splits)
++static int srhpm_ckpt_tail() {
++    static const int n = [] {
++        const char * e = getenv("SRHPM_CKPT_TAIL");
++        return e != nullptr ? std::max(0, atoi(e)) : 0;
++    }();
++    return n;
++}
++
++// SR-HPM prefill ahead of the request ("srhpm_prefill": true): the client sends the message while it is being
++// written. The prompt is cut at the end of the last user message's text, minus a few tokens because the last word
++// may tokenize differently once completed, and without the chat template's tail. One token is sampled and not
++// decoded, so the slot's state ends exactly at the cut and the complete message continues from it: at send time
++// only the last words and the template tail remain to be processed, with no checkpoint restore.
++static void srhpm_prefill_cut(server_task & task, const llama_vocab * vocab) {
++    static const int32_t backoff = [] {
++        const char * e = getenv("SRHPM_PREFILL_BACKOFF");
++        return e != nullptr ? std::max(0, atoi(e)) : 3;
++    }();
++    task.params.n_predict = 1;
++    const auto & spans = task.params.message_spans.spans;
++    for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
++        if (it->role != COMMON_CHAT_ROLE_USER) {
++            continue;
++        }
++        const int32_t p0  = (int32_t) it->pos;
++        int32_t       end = (int32_t) (it->pos + it->len);
++        // the end-of-turn marker: the last control token of the user span, after its opening delimiter
++        for (int32_t j = end - 1; j > p0; j--) {
++            const llama_token t = task.tokens[j];
++            if (t != LLAMA_TOKEN_NULL && (llama_vocab_is_control(vocab, t) || llama_vocab_is_eog(vocab, t))) {
++                end = j;
++                break;
++            }
++        }
++        const int32_t cut = std::max(p0 + 1, end - backoff);
++        if (cut < (int32_t) task.tokens.size() && task.tokens[cut - 1] != LLAMA_TOKEN_NULL) {
++            task.tokens.keep_first(cut);
++            task.params.message_spans.spans.clear();
++            SRV_INF("srhpm prefill: prompt cut at %d tokens\n", cut);
++        }
++        return;
++    }
++}
++
+ struct server_slot {
+     int id;
+ 
+@@ -2778,6 +2823,67 @@ private:
+                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+     }
+ 
++    // SR-HPM (with SRHPM_CKPT_TAIL > 0): save the state at the end of an answer right after sending it, while the
++    // user reads, instead of at the start of the next turn, where the copy (~60 MB of recurrent state for Qwen4,
++    // ~30 ms) adds to the time to first token
++    void srhpm_checkpoint_after_answer(server_slot & slot) {
++        // with reasoning on, the history of the next turn drops the reasoning: the end of the answer is never reused
++        if (srhpm_ckpt_tail() <= 0 || params_base.n_ctx_checkpoints <= 0 || !slot.task ||
++            slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() || slot.task->is_stateless() ||
++            !slot.task->params.cache_prompt || srhpm_prompt_opens_reasoning(slot)) {
++            return;
++        }
++        if (!(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
++            return;
++        }
++        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
++        if (pos_min < 0 || (!slot.prompt.checkpoints.empty() &&
++                            slot.prompt.checkpoints.back()->n_tokens == slot.prompt.n_tokens())) {
++            return;
++        }
++        create_checkpoint(slot, 0, pos_min, pos_max);
++    }
++
++    // SR-HPM: does the prompt end inside an open reasoning block (thinking on)? Reads the text of the last 16 tokens:
++    // the tags may be split over several tokens.
++    bool srhpm_prompt_opens_reasoning(const server_slot & slot) const {
++        const auto & toks = slot.task->tokens;
++        const int    n    = (int) slot.task->n_tokens();
++        std::string tail;
++        for (int i = std::max(0, n - 16); i < n; i++) {
++            if (toks[i] != LLAMA_TOKEN_NULL) {
++                tail += common_token_to_piece(ctx_tgt, toks[i], true);
++            }
++        }
++        const size_t open  = tail.rfind("<think>");
++        const size_t close = tail.rfind("</think>");
++        return open != std::string::npos && (close == std::string::npos || close < open);
++    }
++
++    // SR-HPM (with SRHPM_CKPT_TAIL > 0): with reasoning on, save the state at the end of the prompt once the first
++    // token has been sent. Clients drop the reasoning from the history, so the next turn diverges right there; without
++    // this state it would restore an older checkpoint and reprocess this whole turn.
++    void srhpm_checkpoint_end_of_prompt(server_slot & slot) {
++        if (srhpm_ckpt_tail() <= 0 || params_base.n_ctx_checkpoints <= 0 || !slot.task ||
++            slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() || slot.task->is_stateless() ||
++            !slot.task->params.cache_prompt || !srhpm_prompt_opens_reasoning(slot)) {
++            return;
++        }
++        if (!(ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++              ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0)) {
++            return;
++        }
++        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
++        if (pos_min < 0 || (!slot.prompt.checkpoints.empty() &&
++                            slot.prompt.checkpoints.back()->n_tokens == slot.prompt.n_tokens())) {
++            return;
++        }
++        create_checkpoint(slot, 0, pos_min, pos_max);
++    }
++
+     // checkpoints are appended to the slot save file, after the llama state payload
+     // they cannot be recreated from the final state alone (a recurrent state cannot be rewound)
+     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353; // "SCKP"
+@@ -4435,6 +4541,15 @@ private:
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    // SR-HPM: a short rest of the prompt (a chat turn) is decoded in one batch. Splitting it to place
++                    // checkpoints at the user message and 4 tokens before the end costs a decode per split, and on a
++                    // MoE with experts on the CPU every decode re-reads most of the routed experts. The checkpoint at
++                    // the start of the turn (end of the previous one) is still made, before this batch.
++                    // With reasoning on, the next turn's history drops this turn's reasoning and diverges at the end of
++                    // the generation prompt: that state is saved after the first token is sent (see
++                    // srhpm_checkpoint_end_of_prompt), without a split.
++                    const bool srhpm_one_batch = slot.task->n_tokens() - slot.prompt.n_tokens() <= srhpm_ckpt_tail();
++
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -4473,7 +4588,7 @@ private:
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && !srhpm_one_batch && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+@@ -4487,7 +4602,7 @@ private:
+                         //  - 4 + n_ubatch
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+-                        if (do_checkpoint) {
++                        if (do_checkpoint && !srhpm_one_batch) {
+                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+ 
+                             bool should_break = false;
+@@ -4559,6 +4674,13 @@ private:
+                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+ 
++                    // SR-HPM: the state at the start of this batch was already saved after the previous answer
++                    if (do_checkpoint && srhpm_ckpt_tail() > 0 && !slot.prompt.checkpoints.empty() &&
++                        slot.prompt.checkpoints.back()->n_tokens == n_tokens_start &&
++                        slot.prompt.checkpoints.back()->pos_max == pos_max) {
++                        do_checkpoint = false;
++                    }
++
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+                     //       yet processed and therefore it is not part of the checkpoint.
+                     if (do_checkpoint) {
+@@ -4882,11 +5004,17 @@ private:
+                 // release slot because of stop condition
+                 slot.print_timings();
+                 send_final_response(slot);
++                srhpm_checkpoint_after_answer(slot);
+                 slot.release();
+ 
+                 return;
+             }
+ 
++            // the first token is sent: the state is still at the end of the prompt
++            if (slot.stats.n_gen == 1) {
++                srhpm_checkpoint_end_of_prompt(slot);
++            }
++
+             slot.print_timings_tg();
+         });
+ 
+@@ -5026,6 +5154,7 @@ private:
+                 if (!process_token(result, slot)) {
+                     slot.print_timings();
+                     send_final_response(slot);
++                    srhpm_checkpoint_after_answer(slot);
+                     slot.release();
+ 
+                     return;
+@@ -5363,6 +5492,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+ 
+             task.apply_chat_session(chat_session);
+ 
++            if (json_value(data, "srhpm_prefill", false)) {
++                srhpm_prefill_cut(task, ctx_server.vocab);
++            }
++
+             task.id_slot = json_value(data, "id_slot", -1);
+             sse_ping_interval = task.params.sse_ping_interval;
+ 

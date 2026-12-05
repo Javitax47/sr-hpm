@@ -13,3 +13,4 @@ paper/*.aux
 paper/*.log
 paper/*.out
 bench/bench_*.log
+llama.cpp-srhpm-moe/

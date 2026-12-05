@@ -1,14 +1,37 @@
-# SR-HPM — fast decoding of dense LLMs that do not fit in your GPU
+# SR-HPM — llama.cpp add-ons for models that do not fit in your GPU
 
 **SR-HPM** = **S**peculative verification on **R**AM-resident weights for **H**eterogeneous **P**C **M**emory.
 
-SR-HPM is a patch for [llama.cpp](https://github.com/ggml-org/llama.cpp) plus a small Python launcher that make
-**dense models larger than the GPU's memory** decode several times faster on ordinary PCs. It splits the model
-between GPU and CPU, verifies speculative drafts on the CPU with kernels built for 2–8 tokens, and attacks every
-other cost we could measure in that pipeline.
+SR-HPM is a set of training-free patches for [llama.cpp](https://github.com/ggml-org/llama.cpp), plus a Python
+launcher, for ordinary PCs whose GPU is too small for the model. It does not change the model or its outputs. It
+changes how fast the tokens come out. Two tracks, each a patch on its own llama.cpp commit:
 
-Reference result — **Qwen3.8-27B** (12.4 GB at ~3.5 bpw) on a laptop with an **RTX 3060 Laptop (6 GB)**, a
-**Ryzen 7 5800H** and **32 GB DDR4-3200**:
+| Track | For | What it does | Reference result (RTX 3060 Laptop 6 GB, Ryzen 7 5800H, 32 GB DDR4) |
+|---|---|---|---|
+| **dense** ([patch/](patch/)) | dense models larger than the VRAM | speculative drafts verified on the CPU with kernels built for 2–8 tokens | Qwen3.8-27B: **2.7 → 9.6–10.2 tok/s** decode |
+| **moe** ([patch/moe/](patch/moe/)) | MoE models with experts on the CPU, hybrid (recurrent) models in chat | lossless 4-bit IQ3 expert kernels; chat turns in one batch with state checkpoints off the time to first token; prefill while typing | Qwen4-35B-A3B: **time to first token −50 %** (−69 % with prefill while typing), **decode +25–30 %** |
+
+📄 **Paper (dense track):** [paper/srhpm.pdf](paper/srhpm.pdf) · 🌐 **Site:** https://javitax47.github.io/sr-hpm/
+
+### What SR-HPM is and is not
+
+It is **not a universal plug-in for any inference engine**. The speed comes from changes inside llama.cpp's CPU
+kernels, scheduler and server, so it needs the patched llama.cpp. It is **not model-specific** either: every technique
+applies to a class of models (an architecture, a quantization type, a placement), listed in the
+[applicability table](#which-models-applicability). What works with **any** engine or app:
+
+- **The server is a standard OpenAI-compatible `llama-server`.** Any client or harness (LangChain, LlamaIndex,
+  Open WebUI, Continue, n8n, Qwen Code, your own code) uses it unchanged. See [Using it from your app](#using-it-from-your-app-or-pipeline).
+- **Shorter answers.** A one-line system prompt cuts the time you wait by 46–61 % on any engine
+  ([details](#shorter-answers-the-biggest-lever-on-the-time-you-wait)).
+- **Prefill while typing.** The client sends the message while it is being typed. Any server with a prompt cache gets
+  part of the gain. The SR-HPM server gets all of it ([details](#prefill-while-typing)).
+- **The benchmarks** in [bench/](bench/) talk to any OpenAI-compatible server: decode, turn latency (p50/p95),
+  long contexts, realistic sampling.
+
+## Results
+
+**Dense track:** Qwen3.8-27B (12.4 GB at ~3.5 bpw):
 
 | Configuration | Decode | Prompt processing | Quality vs Q8_0 |
 |---|---|---|---|
@@ -17,10 +40,26 @@ Reference result — **Qwen3.8-27B** (12.4 GB at ~3.5 bpw) on a laptop with an *
 | SR-HPM + large pages | +0–10 % ([details](#large-pages)) | — | KLD 0.043 |
 | SR-HPM + `--relax 1.0` (lossy, opt-in) | ~10.4 tok/s | — | + 0.018 nats/token |
 
-Decode is measured on 10 short prompts, 200 greedy tokens each; prompt processing on a 3.6k-token prompt. SR-HPM
-trades some prompt-processing speed (fewer layers' weights stream through the GPU per batch) for 3.6× faster decoding.
+Decode: 10 short prompts, 200 greedy tokens each. Prompt processing: one 3.6k-token prompt. SR-HPM trades some prompt
+speed (fewer layers' weights stream through the GPU per batch) for 3.6× faster decoding.
 
-📄 **Paper:** [paper/srhpm.pdf](paper/srhpm.pdf) · 🌐 **Site:** https://javitax47.github.io/sr-hpm/
+**MoE track:** Qwen4-35B-A3B UD-IQ3_XXS (256 experts, 8 active, 13.6 GiB of IQ3 experts; 30 of 41 layers recurrent). Measured in
+an ordinary chat: 30 turns of 5–60 new tokens on a cached 4k-token history, thinking off, Qwen's recommended sampling
+(temp 0.7, top-p 0.8, top-k 20, presence 1.5). Seconds, p50 / p95. Same flags in every row (`-ncmoe 35`, `-b/-ub 2048`,
+q8 KV cache):
+
+| Configuration | Time to first token | Time to first sentence | Decode | Pasted 1.4k tokens | First 5k prompt after start |
+|---|---|---|---|---|---|
+| stock llama.cpp (upstream 8ebee8b1) | 0.70 / 1.31 | 1.59 / 2.17 | 21.5–23.4 tok/s | 3.1 s | 12.1 s |
+| **SR-HPM** | **0.35 / 0.63** | **0.70 / 1.15** | **27.0–29.2 tok/s** | 3.3 s | 23.9 s |
+| **SR-HPM + prefill while typing** | **0.22 / 0.27** | **0.66 / 0.90** | 28.1–28.8 tok/s | 3.3 s | 20.8 s |
+
+The first long prompt after a start is slower: the IQ3 expert copies (+~11 GB of RAM) push the mapped originals,
+which the GPU path reads, out of the file cache. Later long prompts are on par with stock.
+
+On a small hybrid model fully on the GPU (LFM3-VL-2B) the checkpoint change also applies: time to first token
+0.06 → 0.03 s, decode unchanged (~174 tok/s). The gain scales with what one extra decode costs, which is large when
+the experts are on the CPU and small when everything is on the GPU.
 
 ## Quick start
 
@@ -29,7 +68,8 @@ trades some prompt-processing speed (fewer layers' weights stream through the GP
 ```powershell
 git clone https://github.com/Javitax47/sr-hpm
 cd sr-hpm
-powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1              # dense track
+powershell -ExecutionPolicy Bypass -File scripts\install_windows.ps1 -Track moe   # MoE track
 python -m srhpm.launch path\to\model.gguf --draft path\to\drafter.gguf --run
 ```
 
@@ -37,25 +77,30 @@ python -m srhpm.launch path\to\model.gguf --draft path\to\drafter.gguf --run
 
 ```bash
 git clone https://github.com/Javitax47/sr-hpm && cd sr-hpm
-bash scripts/install_linux.sh
+bash scripts/install_linux.sh                # dense track
+bash scripts/install_linux.sh --track moe    # MoE track
 python3 -m srhpm.launch path/to/model.gguf --draft path/to/drafter.gguf --run
 ```
 
-The installer clones llama.cpp at the pinned commit ([patch/UPSTREAM_COMMIT](patch/UPSTREAM_COMMIT)), applies
-[patch/srhpm.patch](patch/srhpm.patch) and builds it. The launcher reads the GGUF and the machine (VRAM, RAM, cores,
-large pages, OS) and starts `llama-server` with an OpenAI-compatible API on `http://127.0.0.1:8080`. Without `--run`
-it only prints the command it would run.
+Each installer clones llama.cpp at the track's pinned commit ([patch/UPSTREAM_COMMIT](patch/UPSTREAM_COMMIT),
+[patch/moe/UPSTREAM_COMMIT](patch/moe/UPSTREAM_COMMIT)), applies the track's patch and builds it in
+`llama.cpp-srhpm/` or `llama.cpp-srhpm-moe/`. Both tracks can be installed side by side.
 
-<a id="large-pages"></a>**Large pages** (recommended): on Windows run `scripts\grant_large_pages.ps1` as administrator once, then
-sign out and back in; on Linux enable transparent huge pages (`madvise`). The launcher turns them on when available.
-On the reference laptop they gave +10 % in one A/B pair and a tie in the other (identical output).
+The launcher reads the GGUF and the machine (VRAM, RAM, cores, large pages, OS), picks the track
+(`--track auto`: the MoE build, when installed, for MoE models and for recurrent / sliding-window models that fit
+in VRAM) and starts `llama-server` with an
+OpenAI-compatible API on `http://127.0.0.1:8080`. Without `--run` it only prints the command and the reasons for
+each setting. A drafter (`--draft`) only matters on the dense track.
+
+<a id="large-pages"></a>**Large pages** (dense track, recommended): on Windows run `scripts\grant_large_pages.ps1`
+as administrator once, then sign out and back in. On Linux enable transparent huge pages (`madvise`). The launcher
+turns them on when available. On the reference laptop they gave +10 % in one A/B pair and a tie in the other.
 
 ## Using it from your app or pipeline
 
 What SR-HPM runs is a standard `llama-server` with an **OpenAI-compatible API**, so anything that talks to OpenAI can
-use it by pointing its base URL at the local server — LangChain, LlamaIndex, Open WebUI, Continue, n8n, or your own
-code. The application does not need to know SR-HPM exists; chat, completions, streaming, JSON grammars and tool calls
-come from llama-server unchanged, SR-HPM only changes how fast the tokens are computed.
+use it by pointing its base URL at the local server. The application does not need to know SR-HPM exists. Chat,
+completions, streaming, JSON grammars and tool calls come from llama-server unchanged.
 
 ```python
 from openai import OpenAI
@@ -70,22 +115,76 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   -d '{"messages":[{"role":"user","content":"Hello!"}]}'
 ```
 
-Where it fits, and where it does not:
+### Prefill while typing
+
+A chat client can send the conversation with the **unfinished** message while the user types it (or while speech is
+transcribed), with `max_tokens: 1` and `"srhpm_prefill": true`. The server processes it up to the last few words and
+stops there, without the chat template's tail. When the user sends the message, only those words and the tail remain.
+
+```python
+client.chat.completions.create(model="local", max_tokens=1,
+                               messages=history + [{"role": "user", "content": partial_text}],
+                               extra_body={"srhpm_prefill": True})
+```
+
+- Call it on pauses in typing (e.g. 300 ms without a key press), not on every key press.
+- A server without the patch ignores the field and processes the whole partial prompt plus the template tail. With a
+  prompt cache that still saves part of the work. On a hybrid model the prefix may be thrown away when the message
+  changes.
+- Measured with `bench.lat_bench --typing 0.4,0.8` (two partial sends per message).
+- With greedy sampling the answer was identical to the one without the partial sends.
+
+### Where it fits
 
 | | |
 |---|---|
-| ✅ Long generations from moderate prompts: assistants, code, writing, agents | the decode speedup applies to every generated token |
-| ✅ A single user or a single pipeline worker | one request at a time |
-| ⚠️ Several concurrent requests | they queue: the rollback machinery assumes one sequence (`-np 1`) |
-| ⚠️ Huge prompts with very short answers (classification, RAG with a one-line answer) | prompt processing is 130–170 tok/s vs ~220 in stock llama.cpp on the reference laptop, so the gain shrinks or reverses |
-| ⚠️ Conversations or documents beyond ~10k tokens | decode slows down as the context fills (see [context window](#context-window-sampling-and-thinking)) |
-| ⚠️ Prose where the drafter is weak (e.g. Spanish summaries) | ~6 tok/s instead of ~10 on the same hardware |
-| ➖ Models that fit in VRAM, MoE models, embeddings / reranking | the launcher falls back to the stock llama.cpp path: no gain, no loss |
+| ✅ Dense track: long generations from moderate prompts (assistants, code, writing, agents) | the decode speedup applies to every generated token |
+| ✅ MoE track: chat and agents with many short turns | every turn waits less for its first token and decodes faster |
+| ✅ A single user or a single pipeline worker | |
+| ⚠️ Several concurrent requests on the dense track | `--parallel N` works (draft length per active sequence, `SRHPM_DRAFT_BY_SLOTS`), +18 % aggregate at 4 sequences; one sequence gets the full speed |
+| ⚠️ Huge prompts with very short answers on the dense track | prompt processing is 130–170 tok/s vs ~220 in stock |
+| ⚠️ The first long prompt after starting the MoE track | ~2× slower than stock (RAM trade-off, see [Limits](#limits)) |
+| ⚠️ Prose where the drafter is weak (e.g. Spanish summaries), dense track | ~6 tok/s instead of ~10 |
+| ➖ Models that fit in VRAM, embeddings / reranking | stock llama.cpp path: no gain, no loss |
 
-Other llama.cpp-based programs built from the patched tree (`llama-cli`, language bindings) should pick up the CPU
-kernels with the same environment variables, but only the server + launcher path is tested.
+Other programs built from a patched tree (`llama-cli`, language bindings) should pick up the CPU kernels with the
+same environment variables. Only the server + launcher path is tested.
 
-## Context window, sampling and thinking
+**Experimental:** `srhpm/fanout.py` is an OpenAI-compatible proxy that writes one long answer as several parts at the
+same time (plan → parts → join) on a `--parallel` dense server. It only pays off where several sequences cost about
+as much as one. It is not measured end to end yet.
+
+## Which models (applicability)
+
+Each technique, the models it applies to, and what was measured. "Expected" means the mechanism does not depend on
+the model, but no other model of that class was on hand to measure.
+
+| Technique | Track | Applies to | Measured on | Elsewhere |
+|---|---|---|---|---|
+| Small-batch CPU kernels + speculative verification | dense | dense GGUF models larger than the VRAM; types IQ4_XS, IQ3_S, IQ3_XXS, Q3_K–Q6_K, IQ2_* | Qwen3.8-27B | expected for any dense model with a drafter of the same tokenizer |
+| Cost-aware layer placement, adaptive drafting, dGPU co-verification | dense | same; dGPU co-verification: Windows + CUDA | Qwen3.8-27B | expected |
+| Lazy rollback snapshots | dense | hybrid recurrent models (Gated DeltaNet / Mamba-style layers) | Qwen3.8-27B | expected for the same layer types |
+| Lossless 4-bit IQ3 expert kernels (`SRHPM_IQ3_LUT`) | moe | MoE models whose CPU experts are **IQ3_XXS or IQ3_S**, x86-64 AVX2 | Qwen4-35B-A3B | expected for any MoE with IQ3 experts; **no effect on other quant types** (IQ4_XS was tried: no gain) |
+| One batch per chat turn, checkpoints off the time to first token (`SRHPM_CKPT_TAIL`) | moe | any model for which llama-server keeps context checkpoints: hybrid / recurrent / sliding-window attention | Qwen4-35B-A3B (−50 % TTFT), LFM3-VL-2B (−30 ms) | expected; the gain grows with the cost of one decode. **No effect on plain attention models** (no checkpoints) |
+| Checkpoint at the end of the prompt with reasoning on | moe | templates that open reasoning with a `<think>` tag (Qwen, DeepSeek style) | Qwen4-35B-A3B | other reasoning formats fall back to the after-answer checkpoint |
+| Prefill while typing (`srhpm_prefill`) | moe | any chat template whose user turn ends with a control token; needs client support | Qwen4-35B-A3B | expected |
+| Concise system prompt | any engine | any instruction-tuned model | Qwen3.8-27B | expected |
+
+What the launcher does with a model:
+
+| Situation | What the launcher does |
+|---|---|
+| model fits in VRAM | everything on the GPU; with recurrent / conv / sliding-window layers, the MoE build for its chat checkpoints |
+| **MoE that does not fit**, MoE track installed | upstream `--fit` keeps as many layers' experts on the GPU as fit (`-fitt 256`: 256 MiB margin instead of 1 GiB); IQ3 expert copies when there is RAM for them; batches of 128+ tokens to the GPU; `-b/-ub 2048` |
+| MoE that does not fit, only the dense track | experts on the CPU, the rest on the GPU (stock llama.cpp path) |
+| **dense model that does not fit** | **the dense SR-HPM path** |
+
+Speculative decoding on the dense track needs a **drafter** for the same tokenizer: a DFlash/DFlash2 drafter for the
+model (best), or a small model of the same family (`--draft`). `python -m srhpm.requant` re-quantizes a dense model for
+this layout (CPU layers read as few bytes as possible at the same quality) when you have a near-lossless source
+(Q8_0/BF16) and ~16 GB free.
+
+## Context window, sampling and thinking (dense track)
 
 Measured on the reference laptop with Qwen3.8-27B (`q_speed1`), 10 prompts each:
 
@@ -105,8 +204,8 @@ the conversation or document grows, because every verified token attends to the 
 
 With a quantized cache, llama.cpp's CPU attention handled each (token, query head) row on its own and dequantized the
 whole cache for every row — 24× the traffic for 4 verified tokens and 6 query heads per KV head. SR-HPM's grouped
-attention (`SRHPM_FA_GQA`) now covers quantized caches: each K row is read once per KV head and multiplied in int8
-(the same arithmetic as the stock path, so the output is identical), and each V row is dequantized once:
+attention (`SRHPM_FA_GQA`) reads each K row once per KV head and multiplies it in int8 (the same arithmetic as the
+stock path, so the output is identical), and dequantizes each V row once:
 
 | Tokens in context | Time to first token | Decode before | **Decode now** |
 |---|---|---|---|
@@ -124,14 +223,15 @@ beyond that, time to first token is what limits.
 (9.6 → 8.8 tok/s) because sampled tokens match the drafter less often. `--draft-sampling probabilistic` (the drafter
 samples and the target verifies by rejection, which keeps the distribution exact) does not change that: 8.8–9.0 tok/s.
 
-**Thinking.** With the model's reasoning mode on (the 💡 toggle in the web UI) and temperature 1: 7.5 tok/s, 14 %
-fewer tokens per second than with it off at the same temperature, because reasoning text is harder to draft
-(acceptance 0.53 vs 0.63), on top of the extra tokens it writes. `--thinking off` turns it off server-wide.
+**Thinking.** With the model's reasoning mode on and temperature 1: 7.5 tok/s, 14 % fewer tokens per second than with
+it off at the same temperature, because reasoning text is harder to draft (acceptance 0.53 vs 0.63), on top of the
+extra tokens it writes. `--thinking off` turns it off server-wide.
 
 ## Shorter answers: the biggest lever on the time you wait
 
-What you wait for is tokens ÷ speed. Asking the model to be brief cuts the tokens far more than it costs in speed.
-Same 10 prompts, complete answers (up to 2000 tokens), greedy, thinking off, two rounds:
+What you wait for is tokens ÷ speed. Asking the model to be brief cuts the tokens far more than it costs in speed, and
+it works with **any engine**. Same 10 prompts, complete answers (up to 2000 tokens), greedy, thinking off, two rounds
+(Qwen3.8-27B, dense track):
 
 | System prompt | Tokens per answer | Decode | **Seconds per answer** |
 |---|---|---|---|
@@ -144,33 +244,14 @@ Same 10 prompts, complete answers (up to 2000 tokens), greedy, thinking off, two
 
 The answers stayed correct in this set (arithmetic, proofs, code with docstrings and tests); what goes is the preamble,
 the step-by-step decoration and the closing summary. Telegraphic text is slightly harder to draft (acceptance 0.71 vs
-0.76), which costs 2–4 % of speed. Put one of these lines in your app's system prompt; it works with any client.
-
-## Which models
-
-Any **dense** GGUF model that llama.cpp supports. The launcher picks the path:
-
-| Situation | What the launcher does |
-|---|---|
-| model fits in VRAM | everything on the GPU (SR-HPM adds nothing) |
-| MoE that does not fit | experts on the CPU, the rest on the GPU (stock llama.cpp path) |
-| **dense model that does not fit** | **the SR-HPM path** |
-
-Speculative decoding needs a **drafter** for the same tokenizer: a DFlash/DFlash2 drafter for the model (best), or a
-small model of the same family (`--draft`). Without a drafter SR-HPM still places layers and uses its kernels, but the
-large gains come from verifying several drafted tokens per pass.
-
-Quantization types read by the fast CPU kernels: IQ4_XS, IQ3_S, IQ3_XXS (losslessly re-encoded to 4-bit codes),
-Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS/XS/S. Other types fall back to stock llama.cpp kernels.
-`python -m srhpm.requant` re-quantizes a model for this layout (CPU layers read as few bytes as possible at the same
-quality) when you have a near-lossless source (Q8_0/BF16) and ~16 GB free.
+0.76), which costs 2–4 % of speed. Put one of these lines in your app's system prompt.
 
 ## How it works (short version)
 
-Decoding a dense model that does not fit in VRAM is bound by reading the CPU-side weights from RAM once per token.
-Speculative decoding verifies several drafted tokens in one pass, so the same bytes serve several tokens — but only
-if verifying *M* tokens costs about as much as verifying one. SR-HPM makes that true and removes what else stood in
-the way:
+**Dense track.** Decoding a dense model that does not fit in VRAM is bound by reading the CPU-side weights from RAM
+once per token. Speculative decoding verifies several drafted tokens in one pass, so the same bytes serve several
+tokens — but only if verifying *M* tokens costs about as much as verifying one. SR-HPM makes that true and removes
+what else stood in the way:
 
 1. **Small-batch CPU kernels (`GGML_SRV`).** Each weight block is decoded once and applied to all *M* tokens
    (vpmaddubsw/vpmaddwd), with sign-free paths for offset-coded types and a lossless 4-bit re-encoding (C4) of IQ3.
@@ -185,23 +266,42 @@ the way:
 6. **GPU keep-alive, large pages, split prompt processing** (the recurrent op runs on the GPU in chunks while the
    CPU replays only the first token), and kernel-aware re-quantization.
 
-The full story — including the ~25 ideas that did **not** work and why — is in the [paper](paper/srhpm.pdf) and in
-[research/](research/).
+**MoE track.** With the experts on the CPU, a short chat turn is bound by reading the experts its tokens route to:
+with 8 of 256 experts per token, 20 tokens touch ~47 % of them.
+
+1. **Lossless 4-bit IQ3 experts.** Every 32-weight sub-block of IQ3_XXS / IQ3_S holds 16 signed values, so a 4-bit
+   index into a table holds them exactly (only the block scale is rounded to fp16). The CPU multiplies 8-row
+   interleaved copies with llama.cpp's IQ4_NL kernels: no per-weight grid lookups, ×1.2–2.7 per expert product.
+   The originals stay mapped, so prompts of 128+ tokens still run on the GPU. NMSE vs f32 is lower than stock
+   (q8_0 activations).
+2. **One decode per chat turn.** For hybrid models llama-server split each prompt at up to two places to save
+   recurrent-state checkpoints (~63 MB copies): a 20-token turn was 3 decodes and 3 copies, 0.56 s on this MoE.
+   SR-HPM decodes the turn in one batch and saves the state right after the answer is sent, while the user reads.
+   With reasoning on, it saves the state at the end of the prompt right after the first token, because clients
+   drop the reasoning from the history.
+3. **Prefill while typing** (above).
+
+The dense story — including the ~25 ideas that did **not** work and why — is in the [paper](paper/srhpm.pdf).
+The MoE track's lab notes, negative results included (hot experts in VRAM, MTP speculation), are in
+[research/notes/F8_latency_moe.md](research/notes/F8_latency_moe.md).
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| [patch/](patch/) | `srhpm.patch` for llama.cpp and the upstream commit it applies to |
-| [srhpm/](srhpm/) | launcher (`launch.py`), host detection, layer placement, re-quantization |
-| [scripts/](scripts/) | installers for Windows / Linux, large-page helper |
+| [patch/](patch/) | dense track: `srhpm.patch` for llama.cpp and the upstream commit it applies to |
+| [patch/moe/](patch/moe/) | MoE track: `srhpm-moe.patch` and its upstream commit |
+| [srhpm/](srhpm/) | launcher (`launch.py`), host detection, layer placement, re-quantization, fan-out proxy (`fanout.py`) |
+| [scripts/](scripts/) | installers for Windows / Linux (`-Track` / `--track`), large-page helper |
 | [dgpu/](dgpu/) | CUDA kernels of the dGPU co-verifier (`srhpm_dgpu.dll`) and their tests |
-| [bench/](bench/) | decode / context / prefill benchmarks used for every number in the paper |
-| [research/](research/) | experiment scripts and lab notes (Spanish), including refuted hypotheses |
-| [paper/](paper/) | the paper (LaTeX + PDF) |
+| [bench/](bench/) | benchmarks for any OpenAI-compatible server: decode, turn latency, long contexts, realistic sampling, parallel sequences |
+| [research/](research/) | experiment scripts and lab notes, including refuted hypotheses |
+| [paper/](paper/) | the paper (LaTeX + PDF), dense track |
 | [docs/](docs/) | the project site (GitHub Pages) |
 
 ## Environment variables (set by the launcher)
+
+Dense track:
 
 | Variable | Effect |
 |---|---|
@@ -216,21 +316,42 @@ The full story — including the ~25 ideas that did **not** work and why — is 
 | `SRHPM_FA_GQA=1` | grouped small-batch attention on the CPU |
 | `SRHPM_GDN_DIRECT=1`, `SRHPM_GDN_LAZY=1` | in-place / lazy recurrent snapshots (hybrid models) |
 | `SRHPM_DRAFT_KEEP=3`, `SRHPM_DRAFT_PEXT=0.9` | adaptive draft length |
+| `SRHPM_DRAFT_BY_SLOTS=7,1,1,1,0` | draft length by number of active sequences (`--parallel`) |
 | `SRHPM_RELAX=δ` | lossy relaxed acceptance (opt-in, `--relax`) |
 
-Launcher options beyond the model and drafter: `--ctx`, `--kv-type {f16,q8_0,q4_0}`, `--kv-ram`, `--thinking {auto,on,off}`,
-`--draft-sampling {greedy,probabilistic}`, `--draft-max`, `--relax`, `--retrieval`, `--vram-gib`, `--host`, `--port`.
+MoE track:
+
+| Variable / field | Effect |
+|---|---|
+| `SRHPM_IQ3_LUT=1` | CPU multiplies IQ3_XXS / IQ3_S experts from lossless 4-bit copies (~1.5× their size in extra RAM); `=2` also repacks IQ4_XS (no gain, not used) |
+| `GGML_OP_OFFLOAD_MIN_BATCH=128` | (upstream) batches of 128+ tokens go to the GPU, smaller ones stay on the CPU |
+| `SRHPM_CKPT_TAIL=512` | a prompt with ≤ 512 new tokens is decoded in one batch; the state is saved after the answer (with reasoning on: after the first token). Use with `-ctxcp 8` |
+| `SRHPM_PREFILL_BACKOFF=3` | how many tokens before the end of the partial message a `srhpm_prefill` request stops |
+| `SRHPM_RELEASE_ORIGINALS=1` | opt-in, off by default: drop the mapped IQ3 originals from the process's working set. Avoids paging when RAM is tight, but long prompts then read them from disk (5k prompt: 24 → 45–55 s) |
+| `"srhpm_prefill": true` | request field: process a partial message up to its last words (see [Prefill while typing](#prefill-while-typing)) |
+
+Launcher options beyond the model and drafter: `--track {auto,dense,moe}`, `--ctx`, `--kv-type {f16,q8_0,q4_0}`,
+`--kv-ram`, `--thinking {auto,on,off}`, `--parallel`, `--draft-sampling {greedy,probabilistic}`, `--draft-max`,
+`--relax`, `--retrieval`, `--vram-gib`, `--host`, `--port`.
 
 Instrumentation for research: `GGML_SRV_PROF`, `GGML_OP_PROF`, `SRHPM_SPEC_PROF`, `SRHPM_PASS_LOG`,
 `SRHPM_LATTICE_LOG`, `SRHPM_ACCEPT_LOG`, `GGML_SRV_DUMP_NAMES`.
 
 ## Limits
 
+- **llama.cpp only.** Other engines (vLLM, ExLlama, MLX) and apps that bundle their own llama.cpp build (Ollama,
+  LM Studio) do not get the kernels or the server changes. They do get the concise prompts and the benchmarks.
+- Two tracks on two llama.cpp commits. They are not merged into one build yet, and neither follows upstream
+  automatically: a newer llama.cpp needs the patch re-based.
 - x86-64 with AVX2 for the fast CPU kernels; ARM falls back to stock llama.cpp.
-- One sequence at a time (the rollback machinery assumes `-np 1`).
-- The dGPU co-verifier is Windows + CUDA only; on Linux it is simply not used.
-- Gains depend on the drafter: on prose where the drafter is weak (e.g. Spanish summaries) decode drops to ~6 tok/s
-  with the same hardware.
+- Dense track: one sequence gets the full speed; the dGPU co-verifier is Windows + CUDA only. Gains depend on the
+  drafter: on prose where it is weak (e.g. Spanish summaries) decode drops to ~6 tok/s.
+- MoE track: the IQ3 copies cost ~1.5× the CPU experts' size in RAM (~16 GB for Qwen4-35B-A3B; the launcher skips
+  them when RAM is short). The first long prompt after a start is ~2× slower than stock. Other heavy programs can
+  push the mapped originals out of RAM again. The memory release option is written for Windows (`VirtualUnlock`);
+  on Linux it uses `MADV_COLD`, which was not measured.
+- Tested hardware: one laptop (RTX 3060 Laptop 6 GB, Ryzen 7 5800H, 32 GB DDR4). Tested models: Qwen3.8-27B (dense),
+  Qwen4-35B-A3B (MoE), LFM3-VL-2B (hybrid, checkpoint change only).
 
 ## About the name
 
@@ -241,5 +362,5 @@ GPU + CPU memory hierarchy. The acronym was kept and re-read accordingly.
 
 ## License
 
-MIT (see [LICENSE](LICENSE)). The patch modifies llama.cpp (MIT); the vendored OpenCL headers are Apache-2.0
+MIT (see [LICENSE](LICENSE)). The patches modify llama.cpp (MIT); the vendored OpenCL headers are Apache-2.0
 (Khronos).
