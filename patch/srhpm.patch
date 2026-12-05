@@ -1,5 +1,5 @@
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 564fa9c..e12e0e9 100644
+index 564fa9c4..e12e0e9a 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -695,9 +695,32 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
@@ -37,7 +37,7 @@ index 564fa9c..e12e0e9 100644
          common_sampler_accept(gsmpl, id, true);
  
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 4305ac6..ff16a32 100644
+index 4305ac6a..ff16a324 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -1254,7 +1254,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
@@ -207,7 +207,7 @@ index 4305ac6..ff16a32 100644
              }
  
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index d62a631..f5695b3 100644
+index d62a6310..f5695b31 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -2678,6 +2678,38 @@ extern "C" {
@@ -250,7 +250,7 @@ index d62a631..f5695b3 100644
      //
      // q:       [n_embd_idx, n_head_idx, n_batch, ne3 ]
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 22e5fd9..ac7a526 100644
+index 22e5fd9c..18ecb974 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -5,6 +5,18 @@
@@ -272,7 +272,17 @@ index 22e5fd9..ac7a526 100644
  #include <windows.h>
  #endif
  
-@@ -1147,16 +1159,16 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
+@@ -20,6 +32,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <algorithm>
++#include <map>
++#include <mutex>
++#include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -1147,16 +1162,16 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
      for (int i = 0; i < graph->n_nodes; i++) {
          if (cur_split < sched->n_splits && i == sched->splits[cur_split].i_start) {
              ggml_backend_t split_backend = sched->backends[sched->splits[cur_split].backend_id];
@@ -293,7 +303,7 @@ index 22e5fd9..ac7a526 100644
              cur_split++;
          }
          struct ggml_tensor * node = graph->nodes[i];
-@@ -1165,7 +1177,7 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
+@@ -1165,7 +1180,7 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
          }
          if (sched->debug > 1) {
              ggml_backend_t tensor_backend = ggml_backend_sched_get_tensor_backend(sched, node);
@@ -302,7 +312,7 @@ index 22e5fd9..ac7a526 100644
                  fmt_size(ggml_nbytes(node)), tensor_backend ? ggml_backend_name(tensor_backend) : "NULL", GET_CAUSE(node),
                  graph->use_counts[ggml_hash_find(&graph->visited_hash_set, node)], node->flags & GGML_TENSOR_FLAG_COMPUTE ? 1 : 0);
              for (int j = 0; j < GGML_MAX_SRC; j++) {
-@@ -1174,10 +1186,10 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
+@@ -1174,10 +1189,10 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
                      continue;
                  }
                  ggml_backend_t src_backend = ggml_backend_sched_get_tensor_backend(sched, src);
@@ -315,7 +325,73 @@ index 22e5fd9..ac7a526 100644
          }
      }
  }
-@@ -2558,7 +2570,110 @@ static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend_buffer_ty
+@@ -1862,16 +1877,48 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     }
+ }
+ 
++// GGML_SCHED_PROF=1 (experiment): wall time of each backend's splits (inputs copy + compute, synchronized after each
++// split, so slightly slower than normal) per scheduler, printed every 200 graphs: how long each device waits for the
++// other in one pass
++struct sched_prof_t {
++    std::mutex m;
++    std::map<std::pair<const void *, std::string>, std::pair<int64_t, int64_t>> t; // us, splits
++    std::map<const void *, int64_t> graphs, wall;
++    bool on = [] { const char * e = getenv("GGML_SCHED_PROF"); return e && e[0] == '1'; }();
++    void add(const void * s, const char * name, int64_t us) {
++        std::lock_guard<std::mutex> g(m);
++        auto & v = t[{s, name}];
++        v.first += us;
++        v.second++;
++    }
++    void graph(const void * s, int64_t us) {
++        std::lock_guard<std::mutex> g(m);
++        wall[s] += us;
++        if (++graphs[s] % 200 == 0) {
++            for (auto & kv : t) {
++                if (kv.first.first == s) {
++                    fprintf(stderr, "sched_prof %p graphs %lld wall %.3f ms/graph  %-8s %.3f ms/graph (%.1f %%)\n", s,
++                            (long long) graphs[s], wall[s] / 1e3 / graphs[s], kv.first.second.c_str(),
++                            kv.second.first / 1e3 / graphs[s], 100.0 * kv.second.first / wall[s]);
++                }
++            }
++        }
++    }
++};
++static sched_prof_t sched_prof;
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
++    const int64_t prof_g0 = sched_prof.on ? ggml_time_us() : 0;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
++        const int64_t prof_t0 = sched_prof.on ? ggml_time_us() : 0;
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+@@ -1939,9 +1986,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
++        if (sched_prof.on) {
++            ggml_backend_synchronize(split_backend);
++            sched_prof.add(sched, ggml_backend_name(split_backend), ggml_time_us() - prof_t0);
++        }
+ 
+         prev_backend_id = split_backend_id;
+     }
++    if (sched_prof.on) {
++        sched_prof.graph(sched, ggml_time_us() - prof_g0);
++    }
+ 
+     return GGML_STATUS_SUCCESS;
+ }
+@@ -2558,7 +2612,110 @@ static const char * ggml_backend_cpu_buffer_type_get_name(ggml_backend_buffer_ty
      GGML_UNUSED(buft);
  }
  
@@ -427,7 +503,7 @@ index 22e5fd9..ac7a526 100644
  
      if (data == NULL) {
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 53d39d2..7aeb58a 100644
+index 53d39d24..7aeb58a5 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -3009,7 +3009,10 @@ struct ggml_cplan ggml_graph_plan(
@@ -519,7 +595,7 @@ index 53d39d2..7aeb58a 100644
  }
  
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 85e1701..63d71b8 100644
+index 85e17018..63d71b8a 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -11,6 +11,9 @@
@@ -1036,7 +1112,7 @@ index 85e1701..63d71b8 100644
  
  void ggml_compute_forward_gated_delta_net(
 diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
-index 00a2ea7..afa5f97 100644
+index 00a2ea7d..afa5f978 100644
 --- a/ggml/src/ggml-cpu/ops.h
 +++ b/ggml/src/ggml-cpu/ops.h
 @@ -86,6 +86,8 @@ void ggml_compute_forward_top_k(const struct ggml_compute_params * params, struc
@@ -1050,7 +1126,7 @@ index 00a2ea7..afa5f97 100644
          const struct ggml_compute_params * params,
 diff --git a/ggml/src/ggml-cpu/q4s-verify.inc b/ggml/src/ggml-cpu/q4s-verify.inc
 new file mode 100644
-index 0000000..06cc2d1
+index 00000000..06cc2d1b
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/q4s-verify.inc
 @@ -0,0 +1,234 @@
@@ -1289,7 +1365,7 @@ index 0000000..06cc2d1
 +
 +#endif  // __AVX2__
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 9282ca2..21facee 100644
+index 9282ca29..21faceef 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -4634,16 +4634,31 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
@@ -1390,7 +1466,7 @@ index 9282ca2..21facee 100644
          /* .context = */ new ggml::cpu::repack::extra_buffer_type(),
 diff --git a/ggml/src/ggml-cpu/srhpm-cl/CL/cl.h b/ggml/src/ggml-cpu/srhpm-cl/CL/cl.h
 new file mode 100644
-index 0000000..695deed
+index 00000000..695deeda
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/srhpm-cl/CL/cl.h
 @@ -0,0 +1,2012 @@
@@ -3408,7 +3484,7 @@ index 0000000..695deed
 +#endif  /* __OPENCL_CL_H */
 diff --git a/ggml/src/ggml-cpu/srhpm-cl/CL/cl_platform.h b/ggml/src/ggml-cpu/srhpm-cl/CL/cl_platform.h
 new file mode 100644
-index 0000000..3342016
+index 00000000..3342016f
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/srhpm-cl/CL/cl_platform.h
 @@ -0,0 +1,1478 @@
@@ -4892,7 +4968,7 @@ index 0000000..3342016
 +#endif  /* __CL_PLATFORM_H  */
 diff --git a/ggml/src/ggml-cpu/srhpm-cl/CL/cl_version.h b/ggml/src/ggml-cpu/srhpm-cl/CL/cl_version.h
 new file mode 100644
-index 0000000..3844938
+index 00000000..3844938d
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/srhpm-cl/CL/cl_version.h
 @@ -0,0 +1,81 @@
@@ -4979,7 +5055,7 @@ index 0000000..3844938
 +#endif  /* __CL_VERSION_H */
 diff --git a/ggml/src/ggml-cpu/srv-dgpu.inc b/ggml/src/ggml-cpu/srv-dgpu.inc
 new file mode 100644
-index 0000000..57aa010
+index 00000000..57aa0103
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/srv-dgpu.inc
 @@ -0,0 +1,84 @@
@@ -5069,7 +5145,7 @@ index 0000000..57aa010
 +#endif
 diff --git a/ggml/src/ggml-cpu/srv-igpu.inc b/ggml/src/ggml-cpu/srv-igpu.inc
 new file mode 100644
-index 0000000..8ef83d5
+index 00000000..8ef83d5f
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/srv-igpu.inc
 @@ -0,0 +1,372 @@
@@ -5447,7 +5523,7 @@ index 0000000..8ef83d5
 +#endif  // _WIN32
 diff --git a/ggml/src/ggml-cpu/srv-kernels.inc b/ggml/src/ggml-cpu/srv-kernels.inc
 new file mode 100644
-index 0000000..0c5ac29
+index 00000000..0c5ac29a
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/srv-kernels.inc
 @@ -0,0 +1,777 @@
@@ -6230,7 +6306,7 @@ index 0000000..0c5ac29
 +#endif  // __AVX2__
 diff --git a/ggml/src/ggml-cpu/srv-verify.inc b/ggml/src/ggml-cpu/srv-verify.inc
 new file mode 100644
-index 0000000..fa58f0f
+index 00000000..fa58f0f8
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/srv-verify.inc
 @@ -0,0 +1,444 @@
@@ -6679,7 +6755,7 @@ index 0000000..fa58f0f
 +
 +#endif  // __AVX2__
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index aba2152..33a439f 100644
+index aba21524..33a439f9 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -76,6 +76,7 @@
@@ -6775,7 +6851,7 @@ index aba2152..33a439f 100644
      ggml_backend_cuda_context * ctx = new ggml_backend_cuda_context(device);
      if (ctx == nullptr) {
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 930f1ad..6347f7e 100644
+index 930f1adc..6347f7e9 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -319,6 +319,40 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
@@ -6820,7 +6896,7 @@ index 930f1ad..6347f7e 100644
      // Only list quant-types MMQ supports, others would fall back to cuBLAS.
      if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_ADA_LOVELACE) {
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 5d8449a..6e59303 100644
+index 5d8449a8..6e593032 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -6471,6 +6471,52 @@ struct ggml_tensor * ggml_gated_delta_net(
@@ -6876,8 +6952,60 @@ index 5d8449a..6e59303 100644
  // ggml_lightning_indexer
  
  struct ggml_tensor * ggml_lightning_indexer(
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 9dde1a9b..bda8ee0c 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdio>
+ #include <cstring>
+ #include <limits>
+ #include <map>
+@@ -1559,6 +1560,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
+     const T mask_keep = llama_cast<T>(0.0f);
+     const T mask_drop = llama_cast<T>(-INFINITY);
+ 
++    // SRHPM_ATTN_WINDOW=N[,S] (experiment): every token attends only to the last N positions plus the first S (default
++    // 4). On a hybrid model the recurrent layers still see the whole history: does their state carry the long memory?
++    // Mask only (the masked cells are still computed). Disables the row reuse below, which assumes no window
++    static const std::pair<int32_t, int32_t> attn_win = [] {
++        const char * e = getenv("SRHPM_ATTN_WINDOW");
++        int32_t n = 0, s = 4;
++        if (e) {
++            sscanf(e, "%d,%d", &n, &s);
++        }
++        return std::make_pair(n, s);
++    }();
++    const bool win = attn_win.first > 0;
++
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+@@ -1600,7 +1614,7 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
+ 
+             auto & idxs = seq_idxs[seq_id];
+ 
+-            if (!alibi) {
++            if (!alibi && !win) {
+                 if (seq_srct.find(seq_id) != seq_srct.end()) {
+                     const uint32_t srct = seq_srct[seq_id];
+ 
+@@ -1669,6 +1683,10 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
+                     }
+                 }
+ 
++                if (win && p1 - p0 >= attn_win.first && p0 >= attn_win.second) {
++                    goto skip;
++                }
++
+                 // apply SWA if any
+                 if (swa) {
+                     // see llama_non_causal_type
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 81af890..69f5ab4 100644
+index 81af8903..69f5ab45 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -1684,8 +1684,42 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -6924,7 +7052,7 @@ index 81af890..69f5ab4 100644
              LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
              return {cpu_dev, &pimpl->cpu_buft_list};
 diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
-index 2e15777..54225f8 100644
+index 2e15777e..54225f81 100644
 --- a/src/models/delta-net-base.cpp
 +++ b/src/models/delta-net-base.cpp
 @@ -498,12 +498,24 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
@@ -7074,7 +7202,7 @@ index 2e15777..54225f8 100644
  
      return output;
 diff --git a/src/models/models.h b/src/models/models.h
-index 6c938c4..4c5e1b6 100644
+index 6c938c45..4c5e1b6d 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -98,6 +98,10 @@ struct llm_build_delta_net_base : public llm_graph_context {
@@ -7089,7 +7217,7 @@ index 6c938c4..4c5e1b6 100644
  
  struct llm_build_lfm_base : public llm_graph_context {
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index 8a4e434..9ffdc73 100644
+index 8a4e4341..9ffdc73c 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
 @@ -396,7 +396,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
@@ -7105,7 +7233,7 @@ index 8a4e434..9ffdc73 100644
      cb(state, "state_predelta", il);
  
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index 939f10f..024d654 100644
+index 939f10f7..024d6546 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
 @@ -406,7 +406,10 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
@@ -7121,7 +7249,7 @@ index 939f10f..024d654 100644
      cb(state, "state_predelta", il);
  
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index d5133bd..9dd1c9f 100644
+index d5133bde..9dd1c9f1 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -13010,6 +13010,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
@@ -7136,7 +7264,7 @@ index d5133bd..9dd1c9f 100644
      for (auto k : {20, 40}) {
          test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {151936, 1, 1, 1}, k));
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 3ca2776..b3a81a0 100644
+index 3ca27762..76c7b59f 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -3402,7 +3402,7 @@ private:
@@ -7181,7 +7309,47 @@ index 3ca2776..b3a81a0 100644
              try {
                  scoped_timer t(t_decode, n_decode);
                  // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
-@@ -4869,6 +4895,20 @@ private:
+@@ -3749,6 +3775,26 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
++        // SRHPM_DRAFT_BY_SLOTS="c1,c2,...": cap on each slot's draft length when k slots are generating (entry k, the
++        // last one for more). A pass verifies all slots' drafts together and on a compute-bound CPU every extra row
++        // costs the same, so with several sequences the first draft token of another slot is worth more than the
++        // fourth of this one
++        static const std::vector<int> srhpm_draft_by_slots = [] {
++            std::vector<int> c;
++            if (const char * e = getenv("SRHPM_DRAFT_BY_SLOTS")) {
++                for (const char * q = e; *q;) {
++                    c.push_back(atoi(q));
++                    while (*q && *q != ',') q++;
++                    if (*q == ',') q++;
++                }
++            }
++            return c;
++        }();
++        int srhpm_n_gen = 0;
++        for (const auto & s : slots) {
++            srhpm_n_gen += s.state == SLOT_STATE_GENERATING;
++        }
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS) {
+@@ -3774,7 +3820,11 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (!srhpm_draft_by_slots.empty() && srhpm_n_gen > 0) {
++                    const size_t k = std::min((size_t) srhpm_n_gen, srhpm_draft_by_slots.size()) - 1;
++                    n_draft_max = std::min(n_draft_max, srhpm_draft_by_slots[k]);
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -4869,6 +4919,20 @@ private:
  
                  GGML_ASSERT(accepted.size() >= 1);
  
