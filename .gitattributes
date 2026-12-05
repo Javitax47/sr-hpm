@@ -1,6 +1,4 @@
-* text=auto
+# patches are applied byte for byte; shell scripts must keep LF for bash
 *.patch -text
+UPSTREAM_COMMIT text eol=lf
 *.sh text eol=lf
-*.ps1 text eol=crlf
-*.bat text eol=crlf
-*.pdf binary
