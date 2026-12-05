@@ -159,7 +159,9 @@ def plan(model: str, draft: str | None, ctx: int, host: Host, retrieval: bool = 
             why_lut = ""
         # one expert upload to the GPU per 2048 prompt tokens instead of 512 (long prompts: 22.5 -> 12.0 s for 5k);
         # --fit leaves 256 MiB of VRAM free instead of 1 GiB: on a 6 GB GPU that is 5 layers' experts instead of 1-2
-        args += ["-b", "2048", "-ub", "2048", "-fitt", "256"]
+        # --cache-ram 0: the RAM prompt cache copied 0.6-1 GB of KV + recurrent state per request in the request's
+        # path (turns stalled 2.8-7.5 s, once a crash); the slot's own cache and checkpoints are kept
+        args += ["-b", "2048", "-ub", "2048", "-fitt", "256", "--cache-ram", "0"]
         why = f"MoE of {weights:.1f} GiB (MoE track): experts that fit on the GPU (--fit), the rest on the CPU{why_lut}"
         draft = None
     elif mi["moe"]:

@@ -15,11 +15,11 @@
 \newcommand{\tps}{tok/s}
 
 \title{\textbf{SR-HPM: Speculative Verification on the CPU}\\[2pt]
-\large Fast decoding of dense LLMs larger than GPU memory on consumer hardware}
+\large Fast decoding of dense LLMs larger than GPU memory, and low-latency chat with MoE models,\\ on consumer hardware}
 \author{Javitax47\thanks{Code, data and lab notes: \url{https://github.com/Javitax47/sr-hpm}.
 The experiments, code and text were produced with the assistance of an AI coding agent (Claude, Anthropic)
 under the author's direction.}}
-\date{October 2026}
+\date{October 2026 (MoE track added December 2026)}
 
 \begin{document}
 \maketitle
@@ -38,7 +38,12 @@ re-quantization. On Qwen3.8-27B with an RTX 3060 Laptop and a Ryzen 7 5800H, gre
 ${\sim}10.4$\,\tps{} with an opt-in relaxed acceptance that costs 0.018\,nats per token. We also report about twenty
 ideas that did \emph{not} work---draft trees, rerankers, activation sparsity, layer dropping, 2-bit layers with
 low-rank correction among them---each with the cheap experiment that refuted it, and identify the two walls that remain:
-RAM bandwidth in the typical 4-token pass, and the drafter's acceptance rate.
+RAM bandwidth in the typical 4-token pass, and the drafter's acceptance rate. A second track targets
+mixture-of-experts models whose experts live on the CPU, where a short chat turn is bound by the union of experts its
+tokens route to: a lossless 4-bit table re-encoding of IQ3 experts, one decode per chat turn with recurrent-state
+checkpoints moved off the critical path, and prefill while the user types. On Qwen4-35B-A3B the time to the first
+token of a chat turn drops from 0.70 to 0.35\,s at the median (0.22\,s with prefill while typing) and decoding rises
+from 22 to 28\,\tps.
 \end{abstract}
 
 \section{Introduction}
@@ -73,7 +78,9 @@ over PCIe while the CPU computes the rest (\S\ref{sec:dgpu});
 \item placement, drafting, quantization and system choices, each justified by an A/B measurement, and a launcher
 that applies them to any dense GGUF model (\S\ref{sec:system});
 \item a catalogue of refuted ideas with the experiments that refuted them (\S\ref{sec:negative}), and an analysis of
-where the remaining time goes.
+where the remaining time goes;
+\item a MoE track for chat latency with CPU-resident experts: lossless IQ3 table kernels, checkpoint placement in
+llama-server and prefill while typing, with the conditions under which each one pays off (\S\ref{sec:moe}).
 \end{itemize}
 
 \section{Setting and methodology}
@@ -288,15 +295,103 @@ text drafts slightly worse, acceptance 0.71 vs 0.76), and in this set the answer
 
 \paragraph{Generality.} Nothing in the kernels or the launcher is specific to Qwen: the launcher reads any GGUF,
 chooses between all-GPU, MoE and SR-HPM paths, and places layers by the measured cost of their tensor types. MoE models
-do not benefit---each verified token activates different experts, so verification is not memory-flat.
+do not benefit from speculative verification---each verified token activates different experts, so verification is
+not memory-flat. They get their own track (\S\ref{sec:moe}).
 
 \paragraph{Integration.} The result is a standard \texttt{llama-server} with an OpenAI-compatible HTTP API, so an
 application, agent framework or pipeline uses it by pointing its base URL at the local server; chat, streaming, JSON
 grammars and tool calls are unchanged and SR-HPM only affects how fast tokens are produced. It pays off where
 generation dominates (assistants, code, writing, agents with moderate prompts). It pays off less, or loses, where long
 prompts precede very short answers: prompt processing runs at ${\sim}130$\,\tps{} against ${\sim}220$ for stock
-llama.cpp on the reference laptop, because fewer layers stream their weights through the GPU per batch. Requests are
-served one at a time.
+llama.cpp on the reference laptop, because fewer layers stream their weights through the GPU per batch. One sequence
+gets the full speed; with several (\texttt{-{}-parallel}) the draft length follows the number of active sequences, for
+$+18\%$ aggregate throughput at four.
+
+\section{MoE track: chat latency with CPU-resident experts}\label{sec:moe}
+
+\paragraph{Setting.} Qwen4-35B-A3B in Unsloth's UD-IQ3\_XXS quantization on the same laptop: 40 layers (30 gated
+delta-net, 10 attention) with 256 routed experts of which 8 are active per token, plus a shared expert; 13.6\,GiB of
+IQ3 experts, ${\sim}2$\,GiB of other weights, and a 10.7\,GiB per-layer n-gram embedding table read on demand from the
+mapped file. The experts of 35 layers live in RAM, those of 5 layers and everything else on the GPU (upstream
+llama.cpp 8ebee8b1). The metric is the latency of an ordinary chat: 30 turns of 5, 17 or 60 new tokens on a cached
+4k-token history, thinking off, the model's recommended sampling (temperature 0.7, top-$p$ 0.8, top-$k$ 20, presence
+penalty 1.5), reporting time to first token (TTFT) and to the end of the first sentence at p50 and p95.
+
+\paragraph{Why a short turn is expensive.} With 8 of 256 experts per token, $T$ tokens touch $1-(1-8/256)^T$ of the
+experts: 47\% at $T=20$. A 20-token turn therefore reads ${\sim}7$\,GB of CPU experts---${\sim}190$\,ms at the
+measured 38\,GB/s---while uploading them to the GPU over PCIe~3.0~x8 would take ${\sim}1$\,s. On a dense model a short
+prefill costs about one decode step; on this MoE it costs several, and stock llama.cpp needed 0.58\,s for a 5-token
+message.
+
+\paragraph{Lossless 4-bit IQ3 experts.} The insight of C4 (\S\ref{sec:kernels}) holds for whole tensors: every 32-weight
+sub-block of IQ3\_XXS is a scale times one of 16 signed values $\{\pm4,\pm12,\dots,\pm62\}$, and of IQ3\_S
+$\{\pm1,\pm3,\dots,\pm15\}$. A 4-bit index into a 16-entry table therefore holds the weights exactly; only the block
+scale is rounded to fp16 ($<0.05\%$). We store the CPU experts in llama.cpp's 8-row interleaved IQ4\_NL layout
+(4.5\,bpw) with this table in place of IQ4\_NL's, so the existing AVX2 $8\times8$ kernels multiply them with one
+shuffle per 32 weights instead of grid and sign lookups. \texttt{MUL\_MAT\_ID} sends groups of 4 tokens of an expert
+through the 4-row GEMM and the rest through GEMV. The copies are built at first use and kept beside the mapped
+originals, which the GPU still reads for batches of 128+ tokens. Against the f32 product of the dequantized weights
+the normalized error is $2.8$--$3.0\times10^{-5}$, below the stock kernels' $4.5$--$5.1\times10^{-5}$ (q8\_0
+activations have one scale per 32 values instead of 256). Per expert product: $\times1.2$--$2.0$ at 1 token,
+$\times1.5$--$2.0$ at 5--17, $\times2.0$--$2.7$ at 60. In decode (llama-bench, tg128) 26.8$\to$32.2\,\tps.
+
+\paragraph{One decode per chat turn.} For recurrent and sliding-window models llama-server saves context
+checkpoints (copies of the recurrent state) so that a later request diverging from the cached prompt can resume from
+one. It split every prompt at the start of the last user message and 4 tokens before its end, each split a separate
+decode and each checkpoint a ${\sim}63$\,MB GPU$\to$RAM copy: a 20-token turn was 3 decodes and 3 copies,
+558\,ms in the verbose log. With the experts on the CPU each extra decode re-reads most of them. We decode a turn of
+up to 512 new tokens in one batch and save the state at the end of the answer right after the answer has been sent,
+while the user reads; the next turn starts from it with no copy. With reasoning on the template ends in an open
+\texttt{<think>}, and clients drop the reasoning from the history, so the next turn diverges at the end of this
+prompt: there the state is saved right after the first generated token instead. The tag is detected on the joined
+pieces of the last 16 tokens, as it can span several.
+
+\paragraph{Prefill while typing.} A client may send the conversation with the unfinished message and the request
+field \texttt{"srhpm\_prefill": true}. The server cuts the prompt 3 tokens before the end of the user text (the last
+word may tokenize differently once complete), without the template's tail, decodes it and keeps the state. When the
+message is sent only those tokens and the tail remain. With greedy sampling the answer is identical to the one without
+partial requests.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lccccc}
+\toprule
+Configuration & TTFT & first sentence & decode (\tps) & pasted 1.4k & first 5k \\
+\midrule
+stock llama.cpp & 0.70 / 1.31 & 1.59 / 2.17 & 21.5--23.4 & 3.1\,s & 12.1\,s \\
++ IQ3 table experts & 0.53 / 0.90 & 1.13 / 1.55 & 28.4 & -- & 23.4\,s \\
++ one decode per turn (SR-HPM) & 0.35 / 0.63 & 0.70 / 1.15 & 27.0--29.2 & 3.3\,s & 23.9\,s \\
++ prefill while typing & 0.22 / 0.27 & 0.66 / 0.90 & 28.1--28.8 & 3.3\,s & 20.8\,s \\
+\bottomrule
+\end{tabular}
+\caption{Chat latency on Qwen4-35B-A3B, seconds at p50 / p95 over 30 turns. All rows use the same placement
+(experts of 35 layers on the CPU), $2048$-token batches and a q8 KV cache. ``First 5k'': the first long prompt after
+starting the server. The second row is from an earlier session than the other three.}
+\label{tab:moe}
+\end{table}
+
+\paragraph{Results.} Table~\ref{tab:moe}: the median TTFT halves, and with prefill while typing it falls to 0.22\,s
+with a p95 of 0.27\,s---stalls are gone as well. The cost is memory: the IQ3 copies take ${\sim}16$\,GB in the
+32\,GB machine and push the mapped originals out of the file cache, so the first long prompt after a start reads them
+back from the SSD (12 vs 21--24\,s). Long prompts later in a conversation are on par with stock. On LFM3-VL-2B, a
+small hybrid model (short convolutions and sliding-window attention) fully on the GPU, one decode per turn takes the
+TTFT from 0.06 to 0.03\,s with unchanged decode: the change removes decodes and copies, so it gains what they cost.
+
+\paragraph{Conditions.} Each technique pays off under different conditions. The table kernels need IQ3\_XXS or IQ3\_S
+experts on the CPU, AVX2, and free RAM of about 1.5$\times$ the CPU experts plus a few GB; without the RAM Windows pages
+the copies out and short turns get slower than stock. One decode per turn needs a model for which llama-server keeps
+checkpoints and a client that resends the conversation unchanged; plain attention models have nothing to save.
+Prefill while typing needs client support and a template whose user turn ends with a control token. All three are
+llama.cpp-specific; the client-side pattern and concise system prompts carry over to any engine.
+
+\paragraph{What did not work.} \emph{Hot experts in VRAM:} per-layer router statistics over Spanish chat and code show
+strong skew within a domain (the 32 most used experts take 57\% of the routings) but different hot sets across
+domains (21\%), so a static set is weak; upstream's dynamic MoE cache with CPU misses ties the whole-layer placement
+after warm-up and is worse on cold prompts, because GPU and CPU work on a layer run one after the other.
+\emph{Dropping the mapped originals from RAM} to protect the copies stops the paging but makes long prompts read the
+originals from disk (5k tokens: 24$\to$45--55\,s); it is kept as an option. \emph{IQ4\_XS through the same kernels}:
+$\times0.9$--$1.2$. \emph{MTP speculation}: 30\% acceptance, slower. And a 20-token turn cannot go much below
+${\sim}0.3$\,s of expert work on this machine without reading fewer bytes, which means lossy compression.
 
 \section{What did not work}\label{sec:negative}
 
@@ -349,7 +444,8 @@ Decode still degrades with long contexts (2.2\,\tps{} at 100k tokens), where CPU
 dominates.
 The dGPU co-verifier is implemented for Windows and CUDA. All measurements are on one laptop; desktop CPUs with DDR5
 and more VRAM shift the balance (more layers on the GPU, more bandwidth), and Linux frees ${\sim}1$\,GB of VRAM
-that WDDM reserves. The two levers left with large margins require training, which is outside the scope of a tool
+that WDDM reserves. The MoE track was measured on one MoE model; its table kernels apply only to IQ3 experts, and
+its memory trade-off makes the first long prompt after a start about twice as slow as stock. The two levers left with large margins require training, which is outside the scope of a tool
 for existing models: adapting the drafter's candidate selector to the quantized target (the 4.1$\to$6.3 headroom), and
 layer dropping with a short healing fine-tune.
 

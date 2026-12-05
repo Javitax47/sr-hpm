@@ -61,6 +61,39 @@ On a small hybrid model fully on the GPU (LFM3-VL-2B) the checkpoint change also
 0.06 → 0.03 s, decode unchanged (~174 tok/s). The gain scales with what one extra decode costs, which is large when
 the experts are on the CPU and small when everything is on the GPU.
 
+## Getting these gains: what each one needs
+
+The launcher sets all of this from the GGUF and the machine. This section is for running llama-server by hand, for
+checking why a gain does not show up, and for judging whether your setup is in range.
+
+### Dense track
+
+| Gain | Needs | Turn on | What reduces or cancels it |
+|---|---|---|---|
+| **3.6× decode** (2.7 → 9.6–10.2 tok/s), small-batch kernels + speculative verification | a dense model **larger than the VRAM**; a drafter with the same tokenizer (DFlash/DFlash2 best, or a small model of the family); x86-64 AVX2; CPU layers in IQ4_XS, IQ3_S, IQ3_XXS, Q3_K–Q6_K or IQ2_* | `GGML_SRV=1`, `GGML_SRV_C4=1`, `GGML_SRV_OFF=1`, `LLAMA_GPU_LAYERS` from `srhpm/placement.py`, `--draft` | a weak drafter (Spanish prose: ~6 tok/s); temperature 1: −9 %; reasoning on: 7.5 tok/s; other quant types fall back to stock kernels; a model that fits in VRAM gains nothing |
+| Adaptive drafting (+7–10 %) | a drafter with a confidence signal (DFlash selector) | `SRHPM_DRAFT_KEEP=3`, `SRHPM_DRAFT_PEXT=0.9` | — |
+| Lazy rollback snapshots (+4 %), split prompt processing (+35 % prefill) | hybrid recurrent model (Gated DeltaNet) | `SRHPM_GDN_DIRECT=1`, `SRHPM_GDN_LAZY=1` | `--parallel` > 1 (lazy mode is single-sequence) |
+| dGPU co-verification (−2–4 % per pass) | Windows + CUDA, NVIDIA GPU, passes of 6+ tokens | `GGML_SRV_DGPU` share table (installer builds `srhpm_dgpu.dll`) | short passes (≤ 5 tokens): off by design |
+| Large pages (+0–10 %) | Windows "Lock pages in memory" right (`scripts\grant_large_pages.ps1`), or Linux THP `madvise` | `GGML_LARGE_PAGES=1` | — |
+| Long contexts (×4.4 decode at 100k tokens) | quantized KV cache | `SRHPM_FA_GQA=1`, `--kv-type q8_0` (and `--kv-ram` for 128k+) | time to first token still grows with the prompt (11 min at 100k) |
+| Kernel-aware re-quantization (+5.7 %, same KLD) | a near-lossless source (Q8_0/BF16), ~16 GB free disk | `python -m srhpm.requant` | — |
+
+### MoE track
+
+| Gain | Needs | Turn on | What reduces or cancels it |
+|---|---|---|---|
+| **IQ3 expert kernels**: ×1.2–2.7 per expert product, decode 22 → 28 tok/s, TTFT −25–30 % | an MoE whose experts are **IQ3_XXS or IQ3_S** and do not all fit in VRAM; x86-64 AVX2; **free RAM ≈ 1.5 × the CPU experts' size + 4 GB** (Qwen4-35B-A3B: ~16 GB of copies in 32 GB) | `SRHPM_IQ3_LUT=1` with `GGML_OP_OFFLOAD_MIN_BATCH=128` (prompts of 128+ tokens keep running on the GPU; without it a 512-token batch runs on the CPU at ~170 instead of ~290–366 tok/s) | experts in Q4_K, IQ4_XS or other types: no effect. Not enough RAM: Windows pages the copies out and short turns get slower than stock. Other heavy programs open (browser, game engine) push the mapped originals out, so the next long prompt reads them from disk. The copies are built on first use (warm-up), so the first turn after a start is slow |
+| **One decode per chat turn**: TTFT 0.70 → 0.35 s with the kernels, −30 ms on a small GPU-only model | a model with context checkpoints (recurrent, conv or sliding-window layers); **llama-server** (not llama-cli); the client resends the conversation with the earlier messages unchanged, `cache_prompt` on (the default) | `SRHPM_CKPT_TAIL=512`, `-ctxcp 8`, `--cache-ram 0` | plain attention models: nothing to save. Turns with more than 512 new tokens (pasted text) use stock splitting. A client that rewrites earlier messages (edits, truncation, summaries) makes the server reprocess from the change. Reasoning only detected as an open `<think>` tag |
+| **Prefill while typing**: TTFT p50 0.35 → 0.22 s, p95 0.63 → 0.27 s | the above, plus a client that sends the partial message with `"srhpm_prefill": true`, `max_tokens: 1` on typing pauses; a chat template whose user turn ends with a control token | client side ([example](#prefill-while-typing)); `SRHPM_PREFILL_BACKOFF` (default 3 tokens) | sending on every key press (each request costs a decode); `--parallel` with several active conversations (a partial may land on another slot) |
+| Long prompts in one upload (5k prompt: stock 22.5 → 12.0 s, SR-HPM 31.6 → 23.4 s) | experts that move to the GPU for big batches; VRAM for a 2048-token compute buffer | `-b 2048 -ub 2048` | — |
+| Expert layers in VRAM | upstream `--fit` (default on); no `-ot` / `-ncmoe` of your own (they turn `--fit` off) | `-fitt 256` (256 MiB margin; the default 1 GiB left 1–2 layers instead of 5 on a 6 GB GPU) | other programs using VRAM (the margin is measured at start) |
+
+**Measurement conditions** behind the MoE numbers: Qwen4-35B-A3B UD-IQ3_XXS, RTX 3060 Laptop 6 GB on PCIe 3.0 x8,
+Ryzen 7 5800H, 32 GB DDR4-3200, Windows 11; q8 KV cache, flash attention, 8 threads, 32k context, one slot;
+30 turns of 5–60 new tokens on a cached 4k-token history; thinking off; temp 0.7, top-p 0.8, top-k 20, presence
+penalty 1.5; nothing else heavy running. With more RAM bandwidth (DDR5) the CPU part is faster for both stock and
+SR-HPM; with more VRAM more experts move to the GPU and the CPU share, and with it the gain, shrinks.
+
 ## Quick start
 
 **Windows** (Visual Studio 2022 C++ tools, CMake, Git, Python; optional: CUDA 12.x, LLVM):
@@ -175,7 +208,7 @@ What the launcher does with a model:
 | Situation | What the launcher does |
 |---|---|
 | model fits in VRAM | everything on the GPU; with recurrent / conv / sliding-window layers, the MoE build for its chat checkpoints |
-| **MoE that does not fit**, MoE track installed | upstream `--fit` keeps as many layers' experts on the GPU as fit (`-fitt 256`: 256 MiB margin instead of 1 GiB); IQ3 expert copies when there is RAM for them; batches of 128+ tokens to the GPU; `-b/-ub 2048` |
+| **MoE that does not fit**, MoE track installed | upstream `--fit` keeps as many layers' experts on the GPU as fit (`-fitt 256`: 256 MiB margin instead of 1 GiB); IQ3 expert copies when there is RAM for them; batches of 128+ tokens to the GPU; `-b/-ub 2048`; `--cache-ram 0` |
 | MoE that does not fit, only the dense track | experts on the CPU, the rest on the GPU (stock llama.cpp path) |
 | **dense model that does not fit** | **the dense SR-HPM path** |
 
